@@ -255,17 +255,25 @@ export function formatExotelDialNumber(phone: string): string {
 }
 
 /**
- * Parses `row=2|name=Priya Sharma|phone=+919820411209` CustomField metadata from Exotel.
+ * Parses `row=2|name=Priya Sharma|phone=+919820411209|lang=Hinglish|voice=Kore` CustomField metadata from Exotel.
  * Safely strips surrounding double/single quotes that Exotel's API sometimes wraps around CustomField.
  */
 export function parseExotelCustomField(customField?: string): {
   rowNumber?: number;
   name?: string;
   phone?: string;
+  language?: 'Hindi' | 'English' | 'Hinglish';
+  voiceName?: string;
 } {
   const cleaned = cleanEnvValue(customField);
   if (!cleaned) return {};
-  const result: { rowNumber?: number; name?: string; phone?: string } = {};
+  const result: {
+    rowNumber?: number;
+    name?: string;
+    phone?: string;
+    language?: 'Hindi' | 'English' | 'Hinglish';
+    voiceName?: string;
+  } = {};
   for (const part of cleaned.split('|')) {
     const eqIdx = part.indexOf('=');
     if (eqIdx <= 0) continue;
@@ -278,19 +286,148 @@ export function parseExotelCustomField(customField?: string): {
       result.name = val;
     } else if (key === 'phone' && val) {
       result.phone = val;
+    } else if (key === 'lang' && (val === 'Hindi' || val === 'English' || val === 'Hinglish')) {
+      result.language = val;
+    } else if (key === 'voice' && val) {
+      result.voiceName = val;
     }
   }
   return result;
 }
 
+const EXOTEL_VOICEBOT_PATHS = new Set([
+  '/exotel/media-stream',
+  '/ws/exotel-voicebot',
+  '/exotel/voicebot',
+  '/media-stream',
+  '/voicebot',
+  '/exotel',
+  '/ws',
+  '/',
+]);
+
+/**
+ * Checks whether an incoming WebSocket upgrade path should route to the Exotel Voicebot handler.
+ * Normalizes trailing slashes so misconfigured trailing slashes in Exotel App Bazaar never drop calls.
+ */
+export function isExotelVoicebotPath(pathname: string): boolean {
+  const normalized = (pathname || '/').trim().replace(/\/+$/, '') || '/';
+  return EXOTEL_VOICEBOT_PATHS.has(normalized.toLowerCase());
+}
+
+/**
+ * Resolves the public `wss://` Voicebot WebSocket URL to return to Exotel Dynamic URL queries
+ * or display in settings. Prefers explicit EXOTEL_VOICEBOT_WS_URL, then the incoming public HTTP host
+ * (so externally hosted websites never leak a stale AI Studio preview URL), then APP_URL.
+ */
+export function resolveDynamicVoicebotWsUrl(params: {
+  configuredWsUrl?: string;
+  requestHost?: string;
+  appUrl?: string;
+}): string {
+  const explicitWs = cleanEnvValue(params.configuredWsUrl).replace(/\/+$/, '');
+  if (/^wss?:\/\//i.test(explicitWs)) {
+    return explicitWs;
+  }
+
+  const rawHost = String(params.requestHost || '').split(',')[0].trim();
+  const safeHost = rawHost.replace(/[^a-zA-Z0-9.:-]/g, '');
+  const isLocalHost =
+    !safeHost ||
+    safeHost.startsWith('localhost') ||
+    safeHost.startsWith('127.0.0.1') ||
+    safeHost.startsWith('0.0.0.0');
+  const isAiStudioPreviewHost =
+    /^ais-(?:dev|pre)-/i.test(safeHost);
+
+  if (safeHost && !isLocalHost && !isAiStudioPreviewHost) {
+    return `wss://${safeHost}/exotel/media-stream`;
+  }
+
+  const cleanAppUrl = cleanEnvValue(params.appUrl).replace(/\/+$/, '');
+  if (cleanAppUrl) {
+    const wsBase = cleanAppUrl.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
+    return `${wsBase}/exotel/media-stream`;
+  }
+
+  return safeHost ? `wss://${safeHost}/exotel/media-stream` : '';
+}
+
+/**
+ * Extracts normalized metadata from Exotel's WebSocket `start` event regardless of
+ * snake_case vs camelCase variations across Exotel Voicebot gateway versions.
+ */
+export function extractExotelStartMetadata(
+  msg: Record<string, any>,
+  queryParams?: URLSearchParams
+): {
+  streamSid: string | null;
+  callSid: string;
+  accountSid: string;
+  from: string;
+  to: string;
+  sampleRate: 8000 | 16000 | 24000;
+  customRaw: string;
+} {
+  const start = (msg?.start && typeof msg.start === 'object' ? msg.start : {}) as Record<string, any>;
+  const customParams =
+    start.custom_parameters || start.customParameters || msg.custom_parameters || {};
+
+  const streamSid =
+    String(
+      msg?.stream_sid || msg?.streamSid || start.stream_sid || start.streamSid || ''
+    ).trim() || null;
+  const callSid = String(
+    start.call_sid || start.callSid || msg?.call_sid || msg?.callSid || ''
+  ).trim();
+  const accountSid = String(
+    start.account_sid || start.accountSid || msg?.account_sid || msg?.accountSid || ''
+  ).trim();
+  const from = String(start.from || msg?.from || '').trim();
+  const to = String(start.to || msg?.to || '').trim();
+
+  const rawRate = Number(
+    start.media_format?.sample_rate ||
+      start.mediaFormat?.sampleRate ||
+      msg?.media_format?.sample_rate ||
+      msg?.mediaFormat?.sampleRate ||
+      queryParams?.get('sample-rate') ||
+      queryParams?.get('sample_rate') ||
+      8000
+  );
+  const sampleRate: 8000 | 16000 | 24000 =
+    rawRate === 16000 ? 16000 : rawRate === 24000 ? 24000 : 8000;
+
+  const customRaw = String(
+    customParams.CustomField ||
+      customParams.custom_field ||
+      customParams.customField ||
+      start.custom_field ||
+      start.customField ||
+      msg?.custom_field ||
+      ''
+  ).trim();
+
+  return {
+    streamSid,
+    callSid,
+    accountSid,
+    from,
+    to,
+    sampleRate,
+    customRaw,
+  };
+}
+
 /**
  * Buffers mono 16-bit PCM audio for Exotel Voicebot AgentStream playback.
  * Exotel requires outbound PCM payloads to be clean multiples of 20ms frames
- * (320 bytes at 8kHz, 640 bytes at 16kHz) and specifies 3.2KB (3200 bytes = 200ms at 8kHz) minimum chunks.
+ * (320 bytes at 8kHz, 640 bytes at 16kHz) and specifies 3.2KB (3200 bytes) minimum chunks.
  */
 export class ExotelPcmChunker {
   private readonly frameBytes: number;
   private readonly chunkBytes: number;
+  private readonly minFlushBytes: number;
   private buffer: Uint8Array = new Uint8Array(0);
 
   constructor(sampleRate: number = 8000, chunkMs: number = 200) {
@@ -299,6 +436,8 @@ export class ExotelPcmChunker {
     this.frameBytes = Math.round(safeRate * 0.02) * 2;
     const framesPerChunk = Math.max(1, Math.round(chunkMs / 20));
     this.chunkBytes = this.frameBytes * framesPerChunk;
+    // Exotel minimum chunk size is 3200 bytes (aligned up to a clean 20ms frame multiple)
+    this.minFlushBytes = Math.ceil(3200 / this.frameBytes) * this.frameBytes;
   }
 
   push(pcmBytes: Uint8Array): Uint8Array[] {
@@ -318,13 +457,17 @@ export class ExotelPcmChunker {
   }
 
   /**
-   * Flushes any trailing buffered PCM audio on turnComplete, zero-padding to a clean 20ms frame multiple.
+   * Flushes any trailing buffered PCM audio on turnComplete, zero-padding to at least 3200 bytes
+   * and a clean 20ms frame multiple so Exotel never drops short trailing audio frames.
    */
   flush(): Uint8Array | null {
     if (this.buffer.byteLength === 0) return null;
     const remainder = this.buffer.byteLength % this.frameBytes;
-    const paddedLen =
-      remainder === 0 ? this.buffer.byteLength : this.buffer.byteLength + (this.frameBytes - remainder);
+    const frameAligned =
+      remainder === 0
+        ? this.buffer.byteLength
+        : this.buffer.byteLength + (this.frameBytes - remainder);
+    const paddedLen = Math.max(this.minFlushBytes, frameAligned);
     const padded = new Uint8Array(paddedLen);
     padded.set(this.buffer, 0);
     this.buffer = new Uint8Array(0);

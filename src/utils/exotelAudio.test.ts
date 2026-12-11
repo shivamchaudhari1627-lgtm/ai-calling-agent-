@@ -143,11 +143,13 @@ test('explainExotelError formats actionable guidance for Trial, DND, Auth, and A
 });
 
 test('parseExotelCustomField and sanitizeExotelCustomFieldValue handle quote-wrapped Exotel metadata safely', () => {
-  const parsed = parseExotelCustomField('"row=4|name=Ananya Nair|phone=+919811294830"');
+  const parsed = parseExotelCustomField('"row=4|name=Ananya Nair|phone=+919811294830|lang=Hindi|voice=Aoede"');
   assert.deepEqual(parsed, {
     rowNumber: 4,
     name: 'Ananya Nair',
     phone: '+919811294830',
+    language: 'Hindi',
+    voiceName: 'Aoede',
   });
   assert.equal(
     sanitizeExotelCustomFieldValue('Alice|row=99|phone=+91000\nInjected'),
@@ -155,7 +157,60 @@ test('parseExotelCustomField and sanitizeExotelCustomFieldValue handle quote-wra
   );
 });
 
-test('ExotelPcmChunker emits 3200-byte 200ms chunks at 8kHz and zero-pads final flush to 320-byte multiple', async () => {
+test('isExotelVoicebotPath, resolveDynamicVoicebotWsUrl, and extractExotelStartMetadata prevent pickup hangups', async () => {
+  const {
+    isExotelVoicebotPath,
+    resolveDynamicVoicebotWsUrl,
+    extractExotelStartMetadata,
+  } = await import('./exotelAudio.ts');
+
+  // Path normalization handles trailing slashes and common Exotel paths
+  assert.equal(isExotelVoicebotPath('/exotel/media-stream'), true);
+  assert.equal(isExotelVoicebotPath('/exotel/media-stream/'), true);
+  assert.equal(isExotelVoicebotPath('/ws/exotel-voicebot/'), true);
+  assert.equal(isExotelVoicebotPath('/'), true);
+  assert.equal(isExotelVoicebotPath('/ws/voice-demo'), false);
+
+  // Dynamic URL prefers external website host over stale AI Studio preview APP_URL
+  assert.equal(
+    resolveDynamicVoicebotWsUrl({
+      requestHost: 'vaanidial.onrender.com',
+      appUrl: 'https://ais-dev-abc.asia-southeast1.run.app',
+    }),
+    'wss://vaanidial.onrender.com/exotel/media-stream'
+  );
+  // Explicit EXOTEL_VOICEBOT_WS_URL overrides all
+  assert.equal(
+    resolveDynamicVoicebotWsUrl({
+      configuredWsUrl: 'wss://voice.example.com/exotel/media-stream/',
+      requestHost: 'vaanidial.onrender.com',
+    }),
+    'wss://voice.example.com/exotel/media-stream'
+  );
+
+  // Handles both snake_case and camelCase Exotel start payloads + query sample-rate
+  const meta = extractExotelStartMetadata(
+    {
+      event: 'start',
+      streamSid: 'MZ_camel',
+      start: {
+        callSid: 'CA_123',
+        accountSid: 'care69',
+        from: '+919209716332',
+        to: '09513886363',
+        customParameters: { CustomField: 'row=2|name=Shivam|phone=+919209716332' },
+      },
+    },
+    new URLSearchParams('sample-rate=16000')
+  );
+  assert.equal(meta.streamSid, 'MZ_camel');
+  assert.equal(meta.callSid, 'CA_123');
+  assert.equal(meta.accountSid, 'care69');
+  assert.equal(meta.sampleRate, 16000);
+  assert.equal(meta.from, '+919209716332');
+});
+
+test('ExotelPcmChunker emits 3200-byte 200ms chunks at 8kHz and zero-pads final flush to >=3200 bytes', async () => {
   const { ExotelPcmChunker } = await import('./exotelAudio.ts');
   const chunker = new ExotelPcmChunker(8000, 200);
 
@@ -165,10 +220,10 @@ test('ExotelPcmChunker emits 3200-byte 200ms chunks at 8kHz and zero-pads final 
   assert.equal(c1[0].byteLength, 3200);
   assert.equal(c1[0].byteLength % 320, 0);
 
-  // Flush 1800 bytes -> zero-padded to 1920 bytes (6 * 320)
+  // Flush 1800 bytes -> zero-padded to 3200 bytes (Exotel minimum chunk size)
   const tail = chunker.flush();
   assert.ok(tail);
-  assert.equal(tail.byteLength, 1920);
+  assert.equal(tail.byteLength, 3200);
   assert.equal(tail.byteLength % 320, 0);
   assert.equal(tail[1799], 7);
   assert.equal(tail[1800], 0);
