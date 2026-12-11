@@ -366,11 +366,6 @@ export default function App() {
         `Verifying Row #${customer.rowNumber} (${customer.name || customer.normalizedPhone}) against live Google Sheet...`
       );
 
-      // Update local table optimistically to Calling while backend verifies
-      setCustomers((prev) =>
-        prev.map((c) => (c.rowNumber === customer.rowNumber ? { ...c, status: 'Calling' } : c))
-      );
-
       try {
         const dialRes = await triggerVerifiedOutboundCall({
           spreadsheetId: connectedSpreadsheetId,
@@ -385,6 +380,10 @@ export default function App() {
         });
 
         const callSid = dialRes.callSid;
+        // Mark row as Calling only after Exotel actually accepted the outbound call
+        setCustomers((prev) =>
+          prev.map((c) => (c.rowNumber === customer.rowNumber ? { ...c, status: 'Calling' } : c))
+        );
         setCallHistory((prev) => [
           dialRes.historyEntry,
           ...prev.filter((h) => h.callSid !== callSid),
@@ -521,9 +520,6 @@ export default function App() {
         return;
       }
       setCallError(null);
-      setCustomers((prev) =>
-        prev.map((c) => (c.rowNumber === customer.rowNumber ? { ...c, status: 'Calling' } : c))
-      );
       try {
         const res = await triggerVerifiedVoiceDemoCall({
           spreadsheetId: connectedSpreadsheetId,
@@ -536,6 +532,9 @@ export default function App() {
           allowRetry,
           respectDndColumn: agentConfig.respectDndColumn,
         });
+        setCustomers((prev) =>
+          prev.map((c) => (c.rowNumber === customer.rowNumber ? { ...c, status: 'Calling' } : c))
+        );
         setCallHistory((prev) => [
           res.historyEntry,
           ...prev.filter((h) => h.callSid !== res.callSid),
@@ -604,6 +603,34 @@ export default function App() {
         }
         await handleSyncSheet(undefined, true);
         setActiveCallBanner(null);
+      }
+    },
+    [connectedSpreadsheetId, connectedTab, handleSyncSheet]
+  );
+
+  const handleResetStuckStatus = useCallback(
+    async (customer: SheetCustomer) => {
+      if (!connectedSpreadsheetId || !connectedTab) return;
+      setCallError(null);
+      setCustomers((prev) =>
+        prev.map((c) => (c.rowNumber === customer.rowNumber ? { ...c, status: 'Pending' } : c))
+      );
+      try {
+        await updateSheetCallStatus({
+          spreadsheetId: connectedSpreadsheetId,
+          sheetTab: connectedTab,
+          rowNumber: customer.rowNumber,
+          status: 'Pending',
+        });
+        setActiveCallBanner(null);
+        await handleSyncSheet(undefined, true);
+      } catch (err) {
+        setCallError(
+          `Could not reset Row #${customer.rowNumber}: ${
+            err instanceof Error ? err.message : 'Unknown error'
+          }`
+        );
+        await handleSyncSheet(undefined, true);
       }
     },
     [connectedSpreadsheetId, connectedTab, handleSyncSheet]
@@ -880,6 +907,7 @@ export default function App() {
               onCallSingleCustomer={handleRequestSingleCall}
               onStartBulkCalling={handleRequestBulkCalling}
               onStopBulkCalling={handleStopBulkCalling}
+              onResetStuckStatus={(customer) => void handleResetStuckStatus(customer)}
             />
           )}
 

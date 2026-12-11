@@ -26,7 +26,9 @@ import {
   columnIndexToLetter,
   extractSpreadsheetId,
   getDefaultPromptForLanguage,
+  isActiveCallRecordStale,
   parseSheetValuesToCustomers,
+  reconcileCustomerCallingStatus,
   sanitizeSheetCellValue,
   validateCustomerCallEligibility,
 } from './src/utils/sheetSchema.ts';
@@ -393,18 +395,85 @@ async function syncLiveGoogleSheet(
 
   const parsed = parseSheetValuesToCustomers(data.values ?? []);
 
-  // Overlay live Calling status for rows currently active on this server
-  const customers = parsed.customers.map((customer) => {
+  // Reconcile live server call state against Google Sheet statuses:
+  // - Expire stale active calls and poll Exotel for calls older than 60s
+  // - Overlay "Calling" ONLY for genuinely active non-stale calls
+  // - Auto-heal stale "Calling" cells in the Google Sheet back to "Pending" when no call is active
+  const nowMs = Date.now();
+  const staleCallingRows: number[] = [];
+  const customers = [];
+
+  for (const customer of parsed.customers) {
     const key = makeRowKey(spreadsheetId, sheetTab, customer.rowNumber);
     const activeSid = activeCallBySheetRow.get(key);
+    let hasLiveActiveCall = false;
+
     if (activeSid) {
       const rec = callRecords.get(activeSid);
-      if (rec && !rec.terminal) {
-        return { ...customer, status: 'Calling' as CallStatus };
+      if (!rec) {
+        activeCallBySheetRow.delete(key);
+      } else {
+        if (
+          !rec.terminal &&
+          rec.subdomain !== 'voice-demo' &&
+          nowMs - rec.startedAtMs > 60_000
+        ) {
+          await pollExotelCallStatus(rec);
+        }
+        if (isActiveCallRecordStale(rec, nowMs)) {
+          activeCallBySheetRow.delete(key);
+          if (!rec.terminal) {
+            rec.terminal = true;
+            rec.endedAt = rec.endedAt || formatIstTimestamp();
+            if (rec.status === 'Calling') {
+              rec.status = rec.transcript.length > 0 ? 'Completed' : 'No Answer';
+            }
+          }
+        } else {
+          hasLiveActiveCall = true;
+        }
       }
     }
-    return customer;
-  });
+
+    const reconciled = reconcileCustomerCallingStatus(customer.status, hasLiveActiveCall);
+    if (reconciled.staleCallingCleared) {
+      staleCallingRows.push(customer.rowNumber);
+    }
+    customers.push(
+      reconciled.status === customer.status
+        ? customer
+        : { ...customer, status: reconciled.status }
+    );
+  }
+
+  // Persist auto-healed stale "Calling" -> "Pending" back to Google Sheet so it never reappears
+  if (staleCallingRows.length > 0 && parsed.columnMap.statusIndex >= 0) {
+    try {
+      const statusColLetter = columnIndexToLetter(parsed.columnMap.statusIndex);
+      const batchUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        spreadsheetId
+      )}/values:batchUpdate`;
+      await fetchGoogleSheetsJson(batchUrl, accessToken, {
+        method: 'POST',
+        body: JSON.stringify({
+          valueInputOption: 'RAW',
+          data: staleCallingRows.map((rowNumber) => ({
+            range: `${escapeSheetTab(sheetTab)}!${statusColLetter}${rowNumber}`,
+            values: [['Pending']],
+          })),
+        }),
+      });
+      console.log(
+        `[Sheet Sync] Auto-cleared ${staleCallingRows.length} stale "Calling" row(s) back to Pending: rows ${staleCallingRows.join(', ')}`
+      );
+    } catch (healErr) {
+      console.log(
+        `[Sheet Sync] Could not write auto-healed Pending status back to sheet (non-fatal): ${
+          healErr instanceof Error ? healErr.message : String(healErr)
+        }`
+      );
+    }
+  }
 
   return {
     spreadsheetId,
@@ -1018,6 +1087,13 @@ async function startServer() {
     }
 
     try {
+      const resolvedLastCalled =
+        typeof lastCalled === 'string'
+          ? lastCalled
+          : status === 'Pending'
+            ? undefined
+            : formatIstTimestamp();
+
       const result = await writeCustomerStatusToSheet({
         spreadsheetId,
         sheetTab: cleanTab,
@@ -1025,15 +1101,40 @@ async function startServer() {
         status,
         summary: typeof summary === 'string' ? summary : undefined,
         durationSeconds: typeof durationSeconds === 'number' ? durationSeconds : undefined,
-        lastCalled: typeof lastCalled === 'string' ? lastCalled : formatIstTimestamp(),
+        lastCalled: resolvedLastCalled,
         accessToken,
       });
 
+      const verifiedUser =
+        status !== 'Calling' || (typeof callSid === 'string' && callRecords.has(callSid))
+          ? await verifyGoogleAccessToken(accessToken)
+          : null;
+
       if (typeof callSid === 'string' && callRecords.has(callSid)) {
-        const verifiedUser = await verifyGoogleAccessToken(accessToken);
         const existingRec = callRecords.get(callSid)!;
         if (verifiedUser && existingRec.ownerSub === verifiedUser.sub) {
           existingRec.sheetSynced = true;
+        }
+      }
+
+      // Release any stuck in-memory call lock when resetting or finalizing a row
+      if (status !== 'Calling') {
+        const rowKey = makeRowKey(spreadsheetId, cleanTab, rowNum);
+        const activeSid = activeCallBySheetRow.get(rowKey);
+        if (activeSid) {
+          const activeRec = callRecords.get(activeSid);
+          if (
+            !activeRec ||
+            isActiveCallRecordStale(activeRec) ||
+            (verifiedUser && activeRec.ownerSub === verifiedUser.sub)
+          ) {
+            activeCallBySheetRow.delete(rowKey);
+            if (activeRec && !activeRec.terminal) {
+              activeRec.terminal = true;
+              activeRec.status = status;
+              activeRec.endedAt = formatIstTimestamp();
+            }
+          }
         }
       }
 
@@ -1143,20 +1244,9 @@ async function startServer() {
       return;
     }
 
-    // Step 2: Mark status as "Calling" in Google Sheet before dialing
-    try {
-      await writeCustomerStatusToSheet({
-        spreadsheetId,
-        sheetTab: liveSheet.sheetTab,
-        rowNumber: verifiedCustomer.rowNumber,
-        status: 'Calling',
-        accessToken,
-      });
-    } catch (sheetErr) {
-      console.warn('[Calls Outbound] Could not pre-mark Calling status in sheet:', sheetErr);
-    }
-
-    // Step 3: Place real outbound call via Exotel using ONLY the sheet-verified phone number
+    // Step 2: Place real outbound call via Exotel using ONLY the sheet-verified phone number.
+    // Note: Live "Calling" state is tracked in activeCallBySheetRow only after Exotel accepts
+    // the call, and only final terminal statuses are written to Google Sheets so rows never get stuck.
     const sid = getExotelSid();
     const appId = getExotelAppId();
     const callerId = getExotelCallerId();
@@ -1292,9 +1382,15 @@ async function startServer() {
             body?.message ||
             rawText.slice(0, 220) ||
             `HTTP ${exotelRes.status}`;
-          console.warn(
-            `[Outbound Call Failed] Cluster=${subdomain} AuthMode=${authCandidate.mode} Status=${exotelRes.status} Msg=${exotelMsg}`
-          );
+          if (exotelRes.status === 403) {
+            console.log(
+              `[Outbound Call Policy Block] Cluster=${subdomain} Status=403 Msg=${exotelMsg}`
+            );
+          } else {
+            console.warn(
+              `[Outbound Call Failed] Cluster=${subdomain} AuthMode=${authCandidate.mode} Status=${exotelRes.status} Msg=${exotelMsg}`
+            );
+          }
           lastErrorStatus = exotelRes.status;
           lastErrorMessage = explainExotelError({
             subdomain,
@@ -1472,18 +1568,8 @@ async function startServer() {
       return;
     }
 
-    // Step 2: Pre-mark status as "Calling" in Google Sheet
-    try {
-      await writeCustomerStatusToSheet({
-        spreadsheetId,
-        sheetTab: liveSheet.sheetTab,
-        rowNumber: verifiedCustomer.rowNumber,
-        status: 'Calling',
-        accessToken,
-      });
-    } catch (sheetErr) {
-      console.warn('[Voice Demo] Could not pre-mark Calling status in sheet:', sheetErr);
-    }
+    // Live "Calling" state is tracked in-memory via activeCallBySheetRow while the voice demo runs;
+    // final status is written back to Google Sheets when the call finishes so interrupted demos never stick.
 
     const safeLang: ConversationLanguage =
       language === 'Hindi' || language === 'English' || language === 'Hinglish'

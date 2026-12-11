@@ -51,6 +51,7 @@ interface CustomersDashboardViewProps {
   ) => void;
   onStartBulkCalling: (eligibleCustomers: SheetCustomer[]) => void;
   onStopBulkCalling: () => void;
+  onResetStuckStatus: (customer: SheetCustomer) => void;
 }
 
 const STATUS_STYLE: Record<CallStatus, string> = {
@@ -89,6 +90,7 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
   onCallSingleCustomer,
   onStartBulkCalling,
   onStopBulkCalling,
+  onResetStuckStatus,
 }) => {
   const [statusFilter, setStatusFilter] = useState<'ALL' | CallStatus>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
@@ -532,7 +534,18 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
                         {isDndBlocked ? (
                           <span className="text-xs text-zinc-400">DND Blocked</span>
                         ) : isCalling ? (
-                          <span className="text-xs font-medium text-zinc-700">In Call</span>
+                          <div className="inline-flex items-center justify-end gap-2">
+                            <span className="text-xs font-medium text-zinc-700">In Call</span>
+                            <button
+                              type="button"
+                              onClick={() => onResetStuckStatus(customer)}
+                              aria-label={`Reset status for ${customer.name || customer.phone}`}
+                              className="inline-flex items-center gap-1 rounded-md border border-zinc-300 bg-white px-2 py-1 text-[11px] font-medium text-zinc-700 hover:bg-zinc-50 transition-colors"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              Reset
+                            </button>
+                          </div>
                         ) : (
                           <div className="inline-flex items-center justify-end gap-1.5">
                             <button

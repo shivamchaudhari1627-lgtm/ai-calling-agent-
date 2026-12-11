@@ -411,3 +411,48 @@ export function getDefaultPromptForLanguage(language: ConversationLanguage): str
     'and ask if they have a minute to speak. If they are busy or not interested, thank them politely and wrap up immediately.'
   );
 }
+
+/**
+ * Determines whether an in-memory active call record has gone stale and should be released
+ * so a customer row can never stay permanently locked in the "Calling" state.
+ */
+export function isActiveCallRecordStale(
+  record: {
+    terminal: boolean;
+    subdomain: string;
+    streamConnected: boolean;
+    startedAtMs: number;
+  },
+  nowMs: number = Date.now()
+): boolean {
+  if (record.terminal) return true;
+  const elapsedMs = Math.max(0, nowMs - record.startedAtMs);
+  if (record.subdomain === 'voice-demo') {
+    // Unattached voice demo ticket expires after 90s; active demo expires after 15m
+    if (!record.streamConnected && elapsedMs > 90_000) return true;
+    if (elapsedMs > 15 * 60_000) return true;
+    return false;
+  }
+  // Exotel outbound calls have TimeLimit=180s + TimeOut=30s; anything past 6m is stale
+  return elapsedMs > 6 * 60_000;
+}
+
+/**
+ * Reconciles a customer's persisted Google Sheet status against live server call state.
+ * - If a live non-stale call is active for this row, overlays "Calling".
+ * - If the sheet says "Calling" but NO live call exists on the server, heals it back to "Pending"
+ *   and flags `staleCallingCleared: true` so the sheet cell can be cleaned up automatically.
+ */
+export function reconcileCustomerCallingStatus(
+  sheetStatus: CallStatus,
+  hasLiveActiveCall: boolean
+): { status: CallStatus; staleCallingCleared: boolean } {
+  if (hasLiveActiveCall) {
+    return { status: 'Calling', staleCallingCleared: false };
+  }
+  if (sheetStatus === 'Calling') {
+    return { status: 'Pending', staleCallingCleared: true };
+  }
+  return { status: sheetStatus, staleCallingCleared: false };
+}
+

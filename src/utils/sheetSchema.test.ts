@@ -4,9 +4,11 @@ import {
   columnIndexToLetter,
   detectSheetColumns,
   extractSpreadsheetId,
+  isActiveCallRecordStale,
   normalizeCallStatus,
   normalizeIndianPhone,
   parseSheetValuesToCustomers,
+  reconcileCustomerCallingStatus,
   sanitizeSheetCellValue,
   validateCustomerCallEligibility,
 } from './sheetSchema';
@@ -131,3 +133,78 @@ test('sanitizeSheetCellValue neutralizes spreadsheet formula prefixes and enforc
   assert.equal(sanitizeSheetCellValue('Customer asked for callback tomorrow.'), 'Customer asked for callback tomorrow.');
   assert.equal(sanitizeSheetCellValue('x'.repeat(50), 20).length, 20);
 });
+
+test('reconcileCustomerCallingStatus heals stale sheet Calling rows when no live call exists', () => {
+  // Stale Calling left in Google Sheet with no live server call -> healed to Pending
+  assert.deepEqual(reconcileCustomerCallingStatus('Calling', false), {
+    status: 'Pending',
+    staleCallingCleared: true,
+  });
+
+  // Live call active on server -> overlaid as Calling regardless of sheet cell
+  assert.deepEqual(reconcileCustomerCallingStatus('Pending', true), {
+    status: 'Calling',
+    staleCallingCleared: false,
+  });
+
+  // Terminal / non-Calling sheet statuses remain untouched when no live call exists
+  assert.deepEqual(reconcileCustomerCallingStatus('Completed', false), {
+    status: 'Completed',
+    staleCallingCleared: false,
+  });
+  assert.deepEqual(reconcileCustomerCallingStatus('Failed', false), {
+    status: 'Failed',
+    staleCallingCleared: false,
+  });
+});
+
+test('isActiveCallRecordStale expires abandoned voice demos and stuck Exotel calls', () => {
+  const now = 1_700_000_000_000;
+  // Fresh unattached voice demo (30s old) is still active
+  assert.equal(
+    isActiveCallRecordStale(
+      { terminal: false, subdomain: 'voice-demo', streamConnected: false, startedAtMs: now - 30_000 },
+      now
+    ),
+    false
+  );
+  // Abandoned unattached voice demo (>90s old) is stale
+  assert.equal(
+    isActiveCallRecordStale(
+      { terminal: false, subdomain: 'voice-demo', streamConnected: false, startedAtMs: now - 95_000 },
+      now
+    ),
+    true
+  );
+  // Connected voice demo (3m old) is active; >15m is stale
+  assert.equal(
+    isActiveCallRecordStale(
+      { terminal: false, subdomain: 'voice-demo', streamConnected: true, startedAtMs: now - 180_000 },
+      now
+    ),
+    false
+  );
+  assert.equal(
+    isActiveCallRecordStale(
+      { terminal: false, subdomain: 'voice-demo', streamConnected: true, startedAtMs: now - 16 * 60_000 },
+      now
+    ),
+    true
+  );
+  // Exotel call >6m old is stale; fresh Exotel call (45s old) is active
+  assert.equal(
+    isActiveCallRecordStale(
+      { terminal: false, subdomain: 'api.exotel.com', streamConnected: false, startedAtMs: now - 45_000 },
+      now
+    ),
+    false
+  );
+  assert.equal(
+    isActiveCallRecordStale(
+      { terminal: false, subdomain: 'api.exotel.com', streamConnected: false, startedAtMs: now - 7 * 60_000 },
+      now
+    ),
+    true
+  );
+});
+

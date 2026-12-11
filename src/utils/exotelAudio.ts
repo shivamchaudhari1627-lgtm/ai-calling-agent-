@@ -226,7 +226,7 @@ export function explainExotelError(params: {
     lower.includes('verified') ||
     lower.includes('whitelist')
   ) {
-    return `Exotel blocked this call (${subdomain}, HTTP ${httpStatus}): ${cleanMsg} — For immediate trial testing, open Exotel Dashboard (my.exotel.com) → Co-workers & groups, click UNVERIFIED next to your phone number, and give a missed call to Exotel's verification number (+91-9513885656 or 02249360005). To call any external number, submit KYC under My Account → KYC Docs.`;
+    return `Exotel blocked this call (${subdomain}, HTTP ${httpStatus}): ${cleanMsg} — On a Trial account without KYC, real phone calls only ring numbers verified under Exotel Dashboard (my.exotel.com) → Co-workers & groups (give a missed call to +91-9513885656 or 02249360005). For unverified numbers, use Voice Demo or submit Exotel KYC Docs.`;
   }
   if (lower.includes('callerid') || lower.includes('exophone') || lower.includes('virtual number')) {
     return `Exotel rejected Caller ID (${callerId || 'configured ExoPhone'}): ${cleanMsg}. Confirm EXOTEL_CALLER_ID matches an active ExoPhone in your Exotel account.`;
