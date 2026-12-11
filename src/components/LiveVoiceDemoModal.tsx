@@ -1,0 +1,530 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Loader2, Mic, MicOff, PhoneOff, Send, Volume2 } from 'lucide-react';
+import type {
+  CallHistoryEntry,
+  CallTranscriptTurn,
+  ConversationLanguage,
+  SheetCustomer,
+} from '../types/calling';
+import {
+  base64ToBytes,
+  bytesToBase64,
+  computeRmsLevel,
+  float32ToPcm16Bytes,
+  pcm16BytesToFloat32,
+} from '../utils/browserAudio';
+import { pollServerCallStatus } from '../services/googleSheetsClient';
+
+export interface ActiveVoiceDemoSession {
+  callSid: string;
+  ticket: string;
+  customer: SheetCustomer;
+  sheetTitle: string;
+  sheetTab: string;
+  language: ConversationLanguage;
+  voiceName: string;
+  initialEntry: CallHistoryEntry;
+}
+
+interface LiveVoiceDemoModalProps {
+  session: ActiveVoiceDemoSession | null;
+  onFinished: (finalEntry: CallHistoryEntry, customer: SheetCustomer) => Promise<void>;
+}
+
+function formatTimer(seconds: number): string {
+  const mins = Math.floor(seconds / 60);
+  const rem = seconds % 60;
+  return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
+  session,
+  onFinished,
+}) => {
+  const [connectionState, setConnectionState] = useState<
+    'connecting' | 'live' | 'ending' | 'error'
+  >('connecting');
+  const [statusNote, setStatusNote] = useState<string>('Connecting to Gemini Live voice...');
+  const [micAvailable, setMicAvailable] = useState<boolean>(true);
+  const [isMuted, setIsMuted] = useState<boolean>(false);
+  const [micLevel, setMicLevel] = useState<number>(0);
+  const [agentSpeaking, setAgentSpeaking] = useState<boolean>(false);
+  const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
+  const [transcript, setTranscript] = useState<CallTranscriptTurn[]>([]);
+  const [typedReply, setTypedReply] = useState<string>('');
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const isMutedRef = useRef<boolean>(false);
+  const endingRef = useRef<boolean>(false);
+  const finishedCalledRef = useRef<boolean>(false);
+  const inputAudioCtxRef = useRef<AudioContext | null>(null);
+  const outputAudioCtxRef = useRef<AudioContext | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const nextStartTimeRef = useRef<number>(0);
+  const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    isMutedRef.current = isMuted;
+  }, [isMuted]);
+
+  useEffect(() => {
+    transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [transcript]);
+
+  const stopAllPlayback = () => {
+    for (const src of activeSourcesRef.current) {
+      try {
+        src.stop();
+      } catch {
+        // ignore
+      }
+    }
+    activeSourcesRef.current.clear();
+    nextStartTimeRef.current = 0;
+    setAgentSpeaking(false);
+  };
+
+  const cleanupAudioHardware = () => {
+    stopAllPlayback();
+    if (processorRef.current) {
+      try {
+        processorRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      processorRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+    }
+    if (inputAudioCtxRef.current) {
+      void inputAudioCtxRef.current.close().catch(() => {});
+      inputAudioCtxRef.current = null;
+    }
+    if (outputAudioCtxRef.current) {
+      void outputAudioCtxRef.current.close().catch(() => {});
+      outputAudioCtxRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    if (!session) return;
+
+    endingRef.current = false;
+    finishedCalledRef.current = false;
+    setConnectionState('connecting');
+    setStatusNote('Connecting to Gemini Live voice...');
+    setMicAvailable(true);
+    setIsMuted(false);
+    isMutedRef.current = false;
+    setMicLevel(0);
+    setAgentSpeaking(false);
+    setElapsedSeconds(0);
+    setTranscript([]);
+    setTypedReply('');
+    setErrorMessage(null);
+
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+
+    const completeSession = async (entryFromServer?: CallHistoryEntry) => {
+      if (finishedCalledRef.current) return;
+      finishedCalledRef.current = true;
+      window.clearInterval(timer);
+      cleanupAudioHardware();
+
+      let finalEntry = entryFromServer;
+      if (!finalEntry) {
+        const polled = await pollServerCallStatus(session.callSid);
+        if (polled?.historyEntry) {
+          finalEntry = polled.historyEntry;
+        }
+      }
+      const fallbackEntry: CallHistoryEntry = finalEntry || {
+        ...session.initialEntry,
+        status: 'Completed',
+        durationSeconds: Math.max(1, Math.round((Date.now() - startedAt) / 1000)),
+        summary: 'Live voice demo completed.',
+      };
+
+      await onFinished(fallbackEntry, session.customer);
+    };
+
+    const scheduleOutputChunk = (base64Pcm24k: string) => {
+      try {
+        if (!outputAudioCtxRef.current) {
+          outputAudioCtxRef.current = new AudioContext({ sampleRate: 24000 });
+        }
+        const ctx = outputAudioCtxRef.current;
+        if (ctx.state === 'suspended') {
+          void ctx.resume();
+        }
+        const bytes = base64ToBytes(base64Pcm24k);
+        const samples = pcm16BytesToFloat32(bytes);
+        if (samples.length === 0) return;
+
+        const buffer = ctx.createBuffer(1, samples.length, 24000);
+        buffer.copyToChannel(samples, 0);
+
+        const source = ctx.createBufferSource();
+        source.buffer = buffer;
+        source.connect(ctx.destination);
+
+        const now = ctx.currentTime;
+        const startAt = Math.max(now + 0.02, nextStartTimeRef.current);
+        nextStartTimeRef.current = startAt + buffer.duration;
+
+        activeSourcesRef.current.add(source);
+        setAgentSpeaking(true);
+
+        source.onended = () => {
+          activeSourcesRef.current.delete(source);
+          if (activeSourcesRef.current.size === 0) {
+            setAgentSpeaking(false);
+          }
+        };
+        source.start(startAt);
+      } catch {
+        // non-fatal audio decode error
+      }
+    };
+
+    const startMicCapture = async (ws: WebSocket) => {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setMicAvailable(false);
+        setStatusNote('Live voice active (speaker on — type replies below)');
+        return;
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        mediaStreamRef.current = stream;
+        const inputCtx = new AudioContext({ sampleRate: 16000 });
+        inputAudioCtxRef.current = inputCtx;
+        if (inputCtx.state === 'suspended') {
+          await inputCtx.resume();
+        }
+        const source = inputCtx.createMediaStreamSource(stream);
+        const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+        processorRef.current = processor;
+
+        processor.onaudioprocess = (event) => {
+          if (isMutedRef.current || ws.readyState !== WebSocket.OPEN) {
+            setMicLevel(0);
+            return;
+          }
+          const channelData = event.inputBuffer.getChannelData(0);
+          setMicLevel(computeRmsLevel(channelData));
+          const pcm16k = float32ToPcm16Bytes(channelData, inputCtx.sampleRate, 16000);
+          if (pcm16k.byteLength > 0) {
+            ws.send(JSON.stringify({ type: 'audio', data: bytesToBase64(pcm16k) }));
+          }
+        };
+
+        source.connect(processor);
+        // Connect through a silent gain node so mic audio isn't echoed locally
+        const silentGain = inputCtx.createGain();
+        silentGain.gain.value = 0;
+        processor.connect(silentGain);
+        silentGain.connect(inputCtx.destination);
+      } catch {
+        setMicAvailable(false);
+        setStatusNote('Microphone unavailable — hear the AI speak & type replies below');
+      }
+    };
+
+    const wsProtocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${wsProtocol}//${window.location.host}/ws/voice-demo?ticket=${encodeURIComponent(
+      session.ticket
+    )}`;
+    const ws = new WebSocket(wsUrl);
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      setStatusNote('Connected — waiting for AI agent greeting...');
+    };
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(String(event.data)) as {
+          type?: string;
+          data?: string;
+          message?: string;
+          transcript?: CallTranscriptTurn[];
+          historyEntry?: CallHistoryEntry;
+        };
+        if (msg.type === 'ready') {
+          setConnectionState('live');
+          setStatusNote('Live AI voice connected — speak naturally');
+          void startMicCapture(ws);
+        } else if (msg.type === 'audio' && typeof msg.data === 'string') {
+          scheduleOutputChunk(msg.data);
+        } else if (msg.type === 'interrupted') {
+          stopAllPlayback();
+        } else if (msg.type === 'transcript' && Array.isArray(msg.transcript)) {
+          setTranscript(msg.transcript);
+        } else if (msg.type === 'error') {
+          setErrorMessage(msg.message || 'Voice stream encountered an error.');
+          setConnectionState('error');
+        } else if (msg.type === 'finalized') {
+          void completeSession(msg.historyEntry);
+        }
+      } catch {
+        // ignore malformed frames
+      }
+    };
+
+    ws.onerror = () => {
+      if (!endingRef.current) {
+        setErrorMessage('Lost connection to the live voice server.');
+        setConnectionState('error');
+      }
+    };
+
+    ws.onclose = () => {
+      if (endingRef.current && !finishedCalledRef.current) {
+        void completeSession();
+      }
+    };
+
+    return () => {
+      window.clearInterval(timer);
+      cleanupAudioHardware();
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close();
+      }
+      wsRef.current = null;
+    };
+  }, [session, onFinished]);
+
+  if (!session) return null;
+
+  const handleEndCall = () => {
+    if (endingRef.current) return;
+    endingRef.current = true;
+    setConnectionState('ending');
+    setStatusNote('Summarizing call & updating Google Sheet...');
+    cleanupAudioHardware();
+
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'end' }));
+      window.setTimeout(() => {
+        if (!finishedCalledRef.current && ws.readyState === WebSocket.OPEN) {
+          ws.close();
+        }
+      }, 6000);
+    } else if (!finishedCalledRef.current) {
+      finishedCalledRef.current = true;
+      void pollServerCallStatus(session.callSid).then((polled) =>
+        onFinished(
+          polled?.historyEntry || {
+            ...session.initialEntry,
+            status: 'Completed',
+            durationSeconds: elapsedSeconds,
+            summary: 'Live voice demo completed.',
+          },
+          session.customer
+        )
+      );
+    }
+  };
+
+  const handleSendTypedReply = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = typedReply.trim();
+    if (!clean || !wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return;
+    wsRef.current.send(JSON.stringify({ type: 'text', text: clean }));
+    setTypedReply('');
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="live-voice-demo-title"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/50 p-4"
+    >
+      <div className="w-full max-w-2xl rounded-lg border border-zinc-200 bg-white flex flex-col max-h-[88vh]">
+        {/* Header */}
+        <div className="flex items-start justify-between gap-4 border-b border-zinc-200 px-5 py-4">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span
+                className={`inline-block h-2 w-2 rounded-full shrink-0 ${
+                  connectionState === 'live'
+                    ? 'bg-emerald-600'
+                    : connectionState === 'error'
+                      ? 'bg-red-600'
+                      : 'bg-zinc-400 animate-pulse'
+                }`}
+              />
+              <h2
+                id="live-voice-demo-title"
+                className="font-display text-sm font-semibold text-zinc-900 truncate"
+              >
+                Live AI Voice Call · {session.customer.name || 'Customer'}
+              </h2>
+            </div>
+            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-zinc-500">
+              <span className="font-mono text-zinc-700 tabular-nums">
+                Row #{session.customer.rowNumber} · {session.customer.normalizedPhone}
+              </span>
+              <span>
+                {session.language} · {session.voiceName}
+              </span>
+              <span className="truncate">
+                {session.sheetTitle} ({session.sheetTab})
+              </span>
+            </div>
+          </div>
+
+          <div className="font-mono text-sm font-semibold text-zinc-900 tabular-nums shrink-0">
+            {formatTimer(elapsedSeconds)}
+          </div>
+        </div>
+
+        {/* Live Audio Activity Bar */}
+        <div className="border-b border-zinc-100 bg-zinc-50 px-5 py-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-2 text-xs text-zinc-700 min-w-0">
+            {connectionState === 'connecting' || connectionState === 'ending' ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-900 shrink-0" />
+            ) : (
+              <Volume2
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  agentSpeaking ? 'text-emerald-700' : 'text-zinc-500'
+                }`}
+              />
+            )}
+            <span className="truncate">
+              {agentSpeaking ? 'AI Agent speaking...' : statusNote}
+            </span>
+          </div>
+
+          {micAvailable && connectionState === 'live' && (
+            <div className="flex items-center gap-2 shrink-0">
+              <span className="text-[11px] text-zinc-500">
+                {isMuted ? 'Mic muted' : 'Mic input'}
+              </span>
+              <div className="h-1.5 w-24 rounded-full bg-zinc-200 overflow-hidden">
+                <div
+                  className="h-full bg-zinc-900 transition-[width] duration-75"
+                  style={{ width: `${Math.round(micLevel * 100)}%` }}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Live Transcript */}
+        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3 min-h-[220px] max-h-[340px]">
+          {errorMessage && (
+            <div className="rounded-md border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
+              {errorMessage}
+            </div>
+          )}
+
+          {transcript.length === 0 ? (
+            <div className="h-full flex flex-col items-center justify-center text-center py-8 space-y-1.5">
+              <div className="text-xs font-medium text-zinc-700">
+                {connectionState === 'connecting'
+                  ? 'Starting live Gemini voice session...'
+                  : 'Listening for live conversation...'}
+              </div>
+              <p className="text-xs text-zinc-500 max-w-sm">
+                The AI agent greets the customer first in {session.language}. Speak into your microphone as the customer—or type a reply below—and the final summary will update your Google Sheet when you end the call.
+              </p>
+            </div>
+          ) : (
+            transcript.map((turn) => (
+              <div
+                key={turn.id}
+                className={`flex flex-col gap-0.5 ${
+                  turn.speaker === 'agent' ? 'items-start' : 'items-end'
+                }`}
+              >
+                <div className="flex items-center gap-2 text-[11px] text-zinc-400">
+                  <span className="font-medium text-zinc-600">
+                    {turn.speaker === 'agent' ? 'AI Agent' : session.customer.name || 'Customer'}
+                  </span>
+                  <span className="font-mono tabular-nums">{turn.timestamp}</span>
+                </div>
+                <div
+                  className={`max-w-[85%] rounded-lg px-3.5 py-2 text-sm leading-relaxed ${
+                    turn.speaker === 'agent'
+                      ? 'border border-zinc-200 bg-zinc-50 text-zinc-900'
+                      : 'bg-zinc-900 text-white'
+                  }`}
+                >
+                  {turn.text}
+                </div>
+              </div>
+            ))
+          )}
+          <div ref={transcriptEndRef} />
+        </div>
+
+        {/* Optional Customer Text Reply Bar (helpful in noisy demo rooms or without mic) */}
+        <form
+          onSubmit={handleSendTypedReply}
+          className="border-t border-zinc-100 px-5 py-3 flex items-center gap-2 bg-white"
+        >
+          <input
+            type="text"
+            value={typedReply}
+            onChange={(e) => setTypedReply(e.target.value)}
+            disabled={connectionState !== 'live'}
+            placeholder="Optional: type a customer reply to test without microphone..."
+            className="flex-1 rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-900 focus:outline-none disabled:bg-zinc-50"
+          />
+          <button
+            type="submit"
+            disabled={connectionState !== 'live' || !typedReply.trim()}
+            className="inline-flex items-center gap-1 rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-xs font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-45 transition-colors"
+          >
+            <Send className="h-3.5 w-3.5" />
+            Send
+          </button>
+        </form>
+
+        {/* Footer Controls */}
+        <div className="flex items-center justify-between gap-3 border-t border-zinc-200 bg-zinc-50/70 px-5 py-3.5 rounded-b-lg">
+          <button
+            type="button"
+            onClick={() => setIsMuted((prev) => !prev)}
+            disabled={!micAvailable || connectionState !== 'live'}
+            className="inline-flex items-center gap-1.5 rounded-md border border-zinc-300 bg-white px-3.5 py-2 text-xs font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-45 transition-colors"
+          >
+            {isMuted ? <MicOff className="h-3.5 w-3.5 text-red-600" /> : <Mic className="h-3.5 w-3.5" />}
+            {isMuted ? 'Unmute Mic' : 'Mute Mic'}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleEndCall}
+            disabled={connectionState === 'ending'}
+            className="inline-flex items-center gap-1.5 rounded-md bg-red-700 px-4 py-2 text-xs font-medium text-white hover:bg-red-800 disabled:opacity-50 transition-colors"
+          >
+            {connectionState === 'ending' ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <PhoneOff className="h-3.5 w-3.5" />
+            )}
+            {connectionState === 'ending' ? 'Saving to Sheet...' : 'End Call & Update Sheet'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
