@@ -7,11 +7,13 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
-  FunctionDeclaration,
   GoogleGenAI,
-  LiveServerMessage,
   Modality,
   Type,
+} from '@google/genai';
+import type {
+  FunctionDeclaration,
+  LiveServerMessage,
 } from '@google/genai';
 import {
   buildExotelFlowUrl,
