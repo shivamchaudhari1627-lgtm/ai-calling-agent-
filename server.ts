@@ -5,7 +5,13 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { GoogleGenAI, LiveServerMessage, Modality, Type } from '@google/genai';
+import {
+  FunctionDeclaration,
+  GoogleGenAI,
+  LiveServerMessage,
+  Modality,
+  Type,
+} from '@google/genai';
 import {
   buildExotelFlowUrl,
   cleanEnvValue,
@@ -23,6 +29,16 @@ import {
   sanitizeExotelCustomFieldValue,
   sanitizeExotelSubdomain,
 } from './src/utils/exotelAudio.ts';
+import {
+  buildCallTerminationInstruction,
+  buildInactivityClosingInstruction,
+  computeGoodbyePlaybackWaitMs,
+  computePcm16Rms,
+  detectConversationEndFromTranscript,
+  GOODBYE_MARK_NAME,
+  mergeTranscriptionChunk,
+  parseInactivityTimeoutMs,
+} from './src/utils/callTermination.ts';
 import {
   ALLOWED_VOICE_NAMES,
   CALL_STATUSES,
@@ -79,6 +95,36 @@ const MAX_CALL_RECORDS = 500;
 const TOKEN_CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_TOKEN_CACHE_ENTRIES = 200;
 
+const CALL_INACTIVITY_TIMEOUT_MS = parseInactivityTimeoutMs({
+  timeoutMsRaw: process.env.CALL_INACTIVITY_TIMEOUT_MS || process.env.EXOTEL_INACTIVITY_TIMEOUT_MS,
+  timeoutSecondsRaw:
+    process.env.CALL_INACTIVITY_TIMEOUT_SECONDS || process.env.EXOTEL_INACTIVITY_TIMEOUT_SECONDS,
+});
+
+const VOICE_ACTIVITY_RMS_THRESHOLD = 0.025;
+
+const END_CALL_TOOL: FunctionDeclaration = {
+  name: 'end_call',
+  description:
+    'Cleanly disconnects the active phone call AFTER a short polite closing message has been spoken. Invoke ONLY when the customer says goodbye, confirms completion, says they are busy or not interested, or asks to hang up. Never invoke during the opening greeting or while the customer still has questions.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      reason: {
+        type: Type.STRING,
+        description:
+          'Short machine-readable reason such as customer_goodbye, conversation_completed, customer_busy, or not_interested.',
+      },
+      closing_spoken: {
+        type: Type.BOOLEAN,
+        description:
+          'Set to true if you already spoke the polite closing message in this turn; false if you still need to speak the closing message before disconnecting.',
+      },
+    },
+    required: ['reason'],
+  },
+};
+
 interface VerifiedGoogleUser {
   sub: string;
   email?: string;
@@ -124,18 +170,20 @@ function recordVoicebotEvent(event: string, detail: string): void {
 function appendTranscriptTurn(
   record: InternalCallRecord,
   speaker: 'agent' | 'customer',
-  text: string
+  text: string,
+  options?: { exactFragment?: boolean }
 ): void {
-  const clean = text.trim();
-  if (!clean) return;
+  if (!text || !text.trim()) return;
   const prev = record.transcript[record.transcript.length - 1];
   if (prev && prev.speaker === speaker) {
-    prev.text = `${prev.text} ${clean}`.replace(/\s+/g, ' ').trim();
+    prev.text = options?.exactFragment
+      ? mergeTranscriptionChunk(prev.text, text).trimStart()
+      : `${prev.text} ${text.trim()}`.replace(/\s+/g, ' ').trim();
   } else {
     const turn: CallTranscriptTurn = {
       id: `turn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
       speaker,
-      text: clean,
+      text: options?.exactFragment ? text.trimStart() : text.trim(),
       timestamp: formatIstClock(),
     };
     record.transcript.push(turn);
@@ -863,6 +911,8 @@ async function startServer() {
     res.json({
       status: 'ok',
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      autoDisconnect: true,
+      inactivityTimeoutMs: CALL_INACTIVITY_TIMEOUT_MS,
       exotel: getExotelConfigStatus(Boolean(verifiedUser), req),
       timestamp: new Date().toISOString(),
     });
@@ -1046,7 +1096,7 @@ async function startServer() {
                     .slice(0, 3)
                     .map((e) => `[${e.at}] ${e.event}: ${e.detail}`)
                     .join(' | ')}.`
-                : ` No Exotel Voicebot WebSocket connections received by this server yet — make sure Exotel App ID ${exotelCfg.appId} has a Voicebot Applet pointing to ${resolvedWsUrl || 'wss://<your-domain>/exotel/media-stream'}.`;
+                : ` No Exotel Voicebot WebSocket connections received by this server yet — make sure Exotel App ID ${exotelCfg.appId} has a Voicebot Applet pointing to ${resolvedWsUrl || 'wss://<your-domain>/exotel/media-stream'} followed by a Hangup Applet in Next.`;
 
             res.json({
               configured: true,
@@ -1795,7 +1845,17 @@ async function startServer() {
     const mapped = mapExotelStatusToCallStatus(rawStatus);
     rec.status = mapped;
     if (TERMINAL_EXOTEL_STATUSES.has(rawStatus)) {
+      const wasTerminal = rec.terminal;
       await finalizeCallRecord(rec, mapped);
+      if (!wasTerminal) {
+        console.log(
+          `[Exotel Lifecycle] call_ended callSid=${callSid} source=exotel_webhook status=${rec.status} durationSeconds=${rec.durationSeconds} turns=${rec.transcript.length}`
+        );
+        recordVoicebotEvent(
+          'call_ended',
+          `callSid=${callSid} status=${rec.status} duration=${rec.durationSeconds}s (webhook)`
+        );
+      }
     }
 
     res.json({ received: true, callSid, status: rawStatus });
@@ -1866,6 +1926,7 @@ async function startServer() {
     let connectingLive = false;
     let streamSid: string | null = null;
     let activeRecord: InternalCallRecord | null = null;
+    let activeLanguage: ConversationLanguage = 'Hinglish';
     let exotelSampleRate: 8000 | 16000 | 24000 = 8000;
     let pcmChunker = new ExotelPcmChunker(8000, 200);
     let outboundSeq = 0;
@@ -1874,6 +1935,49 @@ async function startServer() {
     let outboundChunks = 0;
     const pendingInboundAudio: string[] = [];
     let isClosed = false;
+
+    // Graceful call-termination & playback synchronization state
+    type EndCallPhase = 'active' | 'awaiting_goodbye_turn' | 'waiting_playback_completion' | 'closing';
+    let endCallPhase: EndCallPhase = 'active';
+    let endCallReason = '';
+    let endCallDetectedAtMs = 0;
+    let playbackDrainEndMs = 0;
+    let lastActivityAtMs = Date.now();
+    let agentAudioSentInCurrentTurn = false;
+    let lastTurnSentAgentAudioAtMs = 0;
+    let customerAudioActivityFrames = 0;
+    let customerSpeechTurns = 0;
+    let latestCustomerText = '';
+    let latestAgentText = '';
+    let currentTurnCustomerText = '';
+    let currentTurnAgentText = '';
+    let conversationEndLogged = false;
+    let goodbyeAudioCompletedLogged = false;
+    let wsCloseInitiated = false;
+
+    let playbackFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+    let goodbyeSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+    let markCloseCushionTimer: ReturnType<typeof setTimeout> | null = null;
+    let forceTerminateTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearTerminationTimers = () => {
+      if (playbackFallbackTimer) {
+        clearTimeout(playbackFallbackTimer);
+        playbackFallbackTimer = null;
+      }
+      if (goodbyeSafetyTimer) {
+        clearTimeout(goodbyeSafetyTimer);
+        goodbyeSafetyTimer = null;
+      }
+      if (markCloseCushionTimer) {
+        clearTimeout(markCloseCushionTimer);
+        markCloseCushionTimer = null;
+      }
+      if (forceTerminateTimer) {
+        clearTimeout(forceTerminateTimer);
+        forceTerminateTimer = null;
+      }
+    };
 
     // Keep reverse proxies (Render / Cloudflare / Nginx) from dropping idle WebSockets
     const pingTimer = setInterval(() => {
@@ -1886,17 +1990,172 @@ async function startServer() {
       }
     }, 25_000);
 
-    const appendTurn = (speaker: 'agent' | 'customer', text: string) => {
+    const logConversationEnd = (reason: string, source: string) => {
+      if (conversationEndLogged) return;
+      conversationEndLogged = true;
+      endCallReason = reason;
+      endCallDetectedAtMs = Date.now();
+      const sidLabel = activeRecord?.callSid || 'unknown';
+      console.log(
+        `[Exotel Lifecycle] conversation_end callSid=${sidLabel} source=${source} reason=${reason} language=${activeLanguage}`
+      );
+      recordVoicebotEvent(
+        'conversation_end',
+        `callSid=${sidLabel} source=${source} reason=${reason}`
+      );
+    };
+
+    const closeExotelSocketCleanly = (reason: string) => {
+      if (wsCloseInitiated || isClosed) return;
+      wsCloseInitiated = true;
+      endCallPhase = 'closing';
+      clearTerminationTimers();
+      if (liveSession) {
+        try {
+          liveSession.close();
+        } catch {
+          // ignore
+        }
+        liveSession = null;
+      }
+      if (exotelWs.readyState === WebSocket.OPEN || exotelWs.readyState === WebSocket.CONNECTING) {
+        try {
+          exotelWs.close(1000, reason.slice(0, 100) || 'Conversation completed');
+          // Ensure reverse proxies (e.g. Render) never stall waiting for a remote close handshake
+          forceTerminateTimer = setTimeout(() => {
+            if (exotelWs.readyState !== WebSocket.CLOSED) {
+              try {
+                exotelWs.terminate();
+              } catch {
+                // ignore
+              }
+            }
+            void cleanup(`server_close_forced_${reason}`);
+          }, 1500);
+        } catch {
+          void cleanup(`server_close_error_${reason}`);
+        }
+      } else {
+        void cleanup(`server_close_${reason}`);
+      }
+    };
+
+    const onGoodbyeAudioCompleted = (source: 'exotel_mark' | 'playback_timer' | 'safety_timeout') => {
+      if (goodbyeAudioCompletedLogged || isClosed) return;
+      goodbyeAudioCompletedLogged = true;
+      clearTerminationTimers();
+      const waitedMs = endCallDetectedAtMs > 0 ? Math.max(0, Date.now() - endCallDetectedAtMs) : 0;
+      const sidLabel = activeRecord?.callSid || 'unknown';
+      console.log(
+        `[Exotel Lifecycle] goodbye_audio_completed callSid=${sidLabel} source=${source} reason=${endCallReason || 'completed'} waitedMs=${waitedMs}`
+      );
+      recordVoicebotEvent(
+        'goodbye_audio_completed',
+        `callSid=${sidLabel} source=${source} waited=${waitedMs}ms`
+      );
+      // Closing the AgentStream WebSocket cleanly exits the Voicebot applet and advances Exotel Flow to Hangup
+      closeExotelSocketCleanly(endCallReason || 'conversation_completed');
+    };
+
+    const sendExotelMarkEvent = (markName: string) => {
+      if (exotelWs.readyState !== WebSocket.OPEN) return;
+      outboundSeq += 1;
+      try {
+        exotelWs.send(
+          JSON.stringify({
+            event: 'mark',
+            sequence_number: String(outboundSeq),
+            stream_sid: streamSid || activeRecord?.callSid || 'stream',
+            mark: { name: markName },
+          })
+        );
+      } catch {
+        // fallback timer will still close cleanly
+      }
+    };
+
+    const beginWaitingForGoodbyePlayback = (reason: string) => {
+      if (
+        endCallPhase === 'waiting_playback_completion' ||
+        endCallPhase === 'closing' ||
+        isClosed
+      ) {
+        return;
+      }
+      endCallPhase = 'waiting_playback_completion';
+      if (!endCallReason) endCallReason = reason;
+      if (goodbyeSafetyTimer) {
+        clearTimeout(goodbyeSafetyTimer);
+        goodbyeSafetyTimer = null;
+      }
+
+      // Flush any trailing buffered closing PCM audio before marking playback end
+      const tail = pcmChunker.flush();
+      if (tail) {
+        sendExotelAudioChunk(tail);
+      }
+
+      // Ask Exotel AgentStream to notify us when all queued closing audio finishes playing
+      sendExotelMarkEvent(GOODBYE_MARK_NAME);
+
+      const waitMs = computeGoodbyePlaybackWaitMs({
+        playbackDrainEndMs,
+        nowMs: Date.now(),
+      });
+      console.log(
+        `[Exotel Lifecycle] Waiting for closing audio playback (mark=${GOODBYE_MARK_NAME}, fallbackWaitMs=${waitMs})`
+      );
+      playbackFallbackTimer = setTimeout(() => {
+        onGoodbyeAudioCompleted('playback_timer');
+      }, waitMs);
+    };
+
+    // Configurable inactivity timeout fallback (tracks real speech/turn activity, not silent PSTN frames)
+    const inactivityCheckTimer = setInterval(() => {
+      if (isClosed || !activeRecord || endCallPhase !== 'active') return;
+      const nowMs = Date.now();
+      const effectiveLastActivity = Math.max(lastActivityAtMs, playbackDrainEndMs);
+      if (nowMs - effectiveLastActivity < CALL_INACTIVITY_TIMEOUT_MS) return;
+
+      logConversationEnd('inactivity_timeout', 'inactivity_timer');
+      if (liveSession) {
+        endCallPhase = 'awaiting_goodbye_turn';
+        agentAudioSentInCurrentTurn = false;
+        currentTurnAgentText = '';
+        try {
+          liveSession.sendRealtimeInput({
+            text: buildInactivityClosingInstruction(activeLanguage),
+          });
+        } catch {
+          onGoodbyeAudioCompleted('safety_timeout');
+          return;
+        }
+        // Hard safety cutoff in case Gemini does not emit turnComplete
+        goodbyeSafetyTimer = setTimeout(() => {
+          if (agentAudioSentInCurrentTurn) {
+            beginWaitingForGoodbyePlayback('inactivity_timeout');
+          } else {
+            onGoodbyeAudioCompleted('safety_timeout');
+          }
+        }, 8_000);
+      } else {
+        onGoodbyeAudioCompleted('safety_timeout');
+      }
+    }, 2_000);
+
+    const appendTurn = (speaker: 'agent' | 'customer', text: string, exactFragment = false) => {
       if (!activeRecord) return;
-      appendTranscriptTurn(activeRecord, speaker, text);
+      appendTranscriptTurn(activeRecord, speaker, text, { exactFragment });
     };
 
     const sendExotelAudioChunk = (pcmChunk: Uint8Array) => {
       if (exotelWs.readyState !== WebSocket.OPEN || pcmChunk.byteLength === 0) return;
       outboundSeq += 1;
       outboundChunks += 1;
+      const nowMs = Date.now();
       const chunkMs = Math.round((pcmChunk.byteLength / (exotelSampleRate * 2)) * 1000);
       outboundDurationMs += chunkMs;
+      playbackDrainEndMs = Math.max(nowMs, playbackDrainEndMs) + chunkMs;
       exotelWs.send(
         JSON.stringify({
           event: 'media',
@@ -1918,9 +2177,19 @@ async function startServer() {
     };
 
     const forwardExotelMediaToGemini = (payloadB64: string) => {
-      if (!liveSession || !payloadB64) return;
+      if (!liveSession || !payloadB64 || endCallPhase !== 'active') {
+        return;
+      }
       const pcmIn = Buffer.from(payloadB64, 'base64');
       if (pcmIn.byteLength < 2) return;
+      // Track real caller voice activity (ignore silent PSTN frames for inactivity timeout)
+      if (computePcm16Rms(pcmIn) >= VOICE_ACTIVITY_RMS_THRESHOLD) {
+        const nowMs = Date.now();
+        lastActivityAtMs = nowMs;
+        if (nowMs >= playbackDrainEndMs - 200) {
+          customerAudioActivityFrames += 1;
+        }
+      }
       const pcm16k = resamplePcm16(pcmIn, exotelSampleRate, 16000);
       if (pcm16k.byteLength < 2) return;
       liveSession.sendRealtimeInput({
@@ -1934,16 +2203,18 @@ async function startServer() {
     const cleanup = async (reason?: string) => {
       if (isClosed) return;
       isClosed = true;
+      endCallPhase = 'closing';
       clearInterval(pingTimer);
+      clearInterval(inactivityCheckTimer);
+      clearTerminationTimers();
       pendingInboundAudio.length = 0;
       pcmChunker.clear();
-      recordVoicebotEvent(
-        'ws_closed',
-        `${reason || 'ended'} (inFrames=${inboundFrames}, outChunks=${outboundChunks})`
-      );
-      console.log(
-        `[Exotel Voicebot WS] Closed (${reason || 'ended'}) inFrames=${inboundFrames} outChunks=${outboundChunks}`
-      );
+
+      const sidLabel = activeRecord?.callSid || 'unknown';
+      const closeDetail = `${reason || 'ended'} (inFrames=${inboundFrames}, outChunks=${outboundChunks})`;
+      recordVoicebotEvent('websocket_closed', `callSid=${sidLabel} ${closeDetail}`);
+      console.log(`[Exotel Lifecycle] websocket_closed callSid=${sidLabel} ${closeDetail}`);
+
       if (liveSession) {
         try {
           liveSession.close();
@@ -1952,8 +2223,17 @@ async function startServer() {
         }
         liveSession = null;
       }
-      if (activeRecord && !activeRecord.terminal && activeRecord.transcript.length > 0) {
-        await finalizeCallRecord(activeRecord, 'Completed');
+      if (activeRecord && !activeRecord.terminal) {
+        const finalStatus: CallStatus =
+          activeRecord.transcript.length > 0 || outboundChunks > 0 ? 'Completed' : 'No Answer';
+        await finalizeCallRecord(activeRecord, finalStatus);
+        console.log(
+          `[Exotel Lifecycle] call_ended callSid=${activeRecord.callSid} status=${activeRecord.status} reason=${endCallReason || reason || 'ended'} durationSeconds=${activeRecord.durationSeconds} turns=${activeRecord.transcript.length}`
+        );
+        recordVoicebotEvent(
+          'call_ended',
+          `callSid=${activeRecord.callSid} status=${activeRecord.status} duration=${activeRecord.durationSeconds}s turns=${activeRecord.transcript.length}`
+        );
       }
     };
 
@@ -1968,6 +2248,33 @@ async function startServer() {
           return;
         }
 
+        if (eventType === 'mark') {
+          const markName = String(msg.mark?.name || msg.name || '').trim();
+          if (
+            markName === GOODBYE_MARK_NAME &&
+            endCallPhase === 'waiting_playback_completion' &&
+            !goodbyeAudioCompletedLogged
+          ) {
+            if (playbackFallbackTimer) {
+              clearTimeout(playbackFallbackTimer);
+              playbackFallbackTimer = null;
+            }
+            // Brief 250ms telephony DAC flush cushion after Exotel confirms playback completion
+            markCloseCushionTimer = setTimeout(() => {
+              onGoodbyeAudioCompleted('exotel_mark');
+            }, 250);
+          }
+          return;
+        }
+
+        if (eventType === 'clear') {
+          if (endCallPhase !== 'waiting_playback_completion' && endCallPhase !== 'closing') {
+            pcmChunker.clear();
+            playbackDrainEndMs = Date.now();
+          }
+          return;
+        }
+
         if (eventType === 'start') {
           if (liveSession || connectingLive) {
             return;
@@ -1978,6 +2285,7 @@ async function startServer() {
           streamSid = startMeta.streamSid;
           exotelSampleRate = startMeta.sampleRate;
           pcmChunker = new ExotelPcmChunker(exotelSampleRate, 200);
+          lastActivityAtMs = Date.now();
 
           const parsedCustom = parseExotelCustomField(startMeta.customRaw);
           const normFrom = startMeta.from ? normalizeIndianPhone(startMeta.from).normalized : '';
@@ -2119,7 +2427,7 @@ async function startServer() {
             `CallSid=${activeRecord.callSid} StreamSid=${streamSid || 'none'} Rate=${exotelSampleRate}Hz`
           );
           console.log(
-            `[Exotel Voicebot WS] Stream attached CallSid=${activeRecord.callSid} StreamSid=${streamSid || 'none'} Rate=${exotelSampleRate}Hz`
+            `[Exotel Voicebot WS] Stream attached CallSid=${activeRecord.callSid} StreamSid=${streamSid || 'none'} Rate=${exotelSampleRate}Hz InactivityTimeout=${CALL_INACTIVITY_TIMEOUT_MS}ms`
           );
 
           if (!process.env.GEMINI_API_KEY) {
@@ -2133,13 +2441,15 @@ async function startServer() {
           const customerName = activeRecord.customerName || parsedCustom.name || 'Customer';
           const companyPart = activeRecord.company ? ` from ${activeRecord.company}` : '';
           const language: ConversationLanguage = activeRecord.language || 'Hinglish';
+          activeLanguage = language;
           const voiceName = activeRecord.voiceName || 'Kore';
           const basePrompt =
             activeRecord.systemPrompt || getDefaultPromptForLanguage(language);
           const systemInstruction =
             `${basePrompt}\n\n` +
             `Conversation language: ${language}. You are on a live outbound phone call with ${customerName}${companyPart}. ` +
-            `Speak naturally, politely, and concisely like a real Indian outbound calling representative. Wait for the customer to respond after your greeting.`;
+            `Speak naturally, politely, and concisely like a real Indian outbound calling representative. Wait for the customer to respond after your greeting.\n\n` +
+            buildCallTerminationInstruction(language);
 
           try {
             liveSession = await liveAi.live.connect({
@@ -2153,28 +2463,132 @@ async function startServer() {
                 },
                 inputAudioTranscription: {},
                 outputAudioTranscription: {},
+                tools: [{ functionDeclarations: [END_CALL_TOOL] }],
                 systemInstruction,
               },
               callbacks: {
                 onmessage: (message: LiveServerMessage) => {
+                  // Handle native end_call tool calls from Gemini Live
+                  for (const call of message.toolCall?.functionCalls ?? []) {
+                    if (call.name !== 'end_call') continue;
+                    const args = (call.args && typeof call.args === 'object' ? call.args : {}) as {
+                      reason?: unknown;
+                      closing_spoken?: unknown;
+                    };
+                    const reason =
+                      typeof args.reason === 'string' && args.reason.trim()
+                        ? args.reason.trim().slice(0, 64)
+                        : 'conversation_completed';
+                    const justFinishedSpeakingTurn =
+                      !agentAudioSentInCurrentTurn &&
+                      lastTurnSentAgentAudioAtMs > 0 &&
+                      Date.now() - lastTurnSentAgentAudioAtMs <= 3000;
+
+                    logConversationEnd(reason, 'tool_call');
+
+                    if (endCallPhase === 'active') {
+                      if (justFinishedSpeakingTurn) {
+                        // Closing audio turn already reached turnComplete; flush and wait for playback completion.
+                        beginWaitingForGoodbyePlayback(reason);
+                      } else if (agentAudioSentInCurrentTurn) {
+                        // Gemini Live emits toolCall mid-stream while remaining closing audio chunks are still arriving.
+                        // Keep streaming until turnComplete, then wait for Exotel playback drain and close cleanly.
+                        endCallPhase = 'awaiting_goodbye_turn';
+                        goodbyeSafetyTimer = setTimeout(() => {
+                          beginWaitingForGoodbyePlayback(reason);
+                        }, 6_000);
+                      } else {
+                        endCallPhase = 'awaiting_goodbye_turn';
+                        if (liveSession && call.id) {
+                          try {
+                            liveSession.sendToolResponse({
+                              functionResponses: [
+                                {
+                                  id: call.id,
+                                  name: call.name,
+                                  response: {
+                                    status: 'speak_closing_now',
+                                    message: `Speak ONE short polite closing sentence in ${language} now, then stop. Do not ask any questions.`,
+                                  },
+                                },
+                              ],
+                            });
+                          } catch {
+                            onGoodbyeAudioCompleted('safety_timeout');
+                            continue;
+                          }
+                        }
+                        goodbyeSafetyTimer = setTimeout(() => {
+                          if (agentAudioSentInCurrentTurn) {
+                            beginWaitingForGoodbyePlayback(reason);
+                          } else {
+                            onGoodbyeAudioCompleted('safety_timeout');
+                          }
+                        }, 8_000);
+                      }
+                    }
+                  }
+
                   const content = message.serverContent;
                   if (!content) return;
 
                   if (content.inputTranscription?.text) {
-                    appendTurn('customer', content.inputTranscription.text);
+                    const rawChunk = content.inputTranscription.text;
+                    if (rawChunk.trim()) {
+                      lastActivityAtMs = Date.now();
+                      appendTurn('customer', rawChunk, true);
+                      currentTurnCustomerText = mergeTranscriptionChunk(currentTurnCustomerText, rawChunk);
+                      latestCustomerText = currentTurnCustomerText.trim();
+                      if (currentTurnAgentText) {
+                        currentTurnAgentText = '';
+                      }
+                    }
                   }
+
                   if (content.outputTranscription?.text) {
-                    appendTurn('agent', content.outputTranscription.text);
+                    const rawChunk = content.outputTranscription.text;
+                    if (rawChunk.trim()) {
+                      if (currentTurnCustomerText || customerAudioActivityFrames >= 3) {
+                        customerSpeechTurns += 1;
+                        if (currentTurnCustomerText.trim()) {
+                          latestCustomerText = currentTurnCustomerText.trim();
+                        }
+                        currentTurnCustomerText = '';
+                        customerAudioActivityFrames = 0;
+                      }
+                      appendTurn('agent', rawChunk, true);
+                      currentTurnAgentText = mergeTranscriptionChunk(currentTurnAgentText, rawChunk);
+                      latestAgentText = currentTurnAgentText.trim();
+                    }
                   }
+
                   if (content.interrupted) {
-                    pcmChunker.clear();
-                    if (exotelWs.readyState === WebSocket.OPEN && streamSid) {
-                      exotelWs.send(JSON.stringify({ event: 'clear', stream_sid: streamSid }));
+                    if (endCallPhase === 'active') {
+                      pcmChunker.clear();
+                      playbackDrainEndMs = Date.now();
+                      agentAudioSentInCurrentTurn = false;
+                      if (exotelWs.readyState === WebSocket.OPEN && streamSid) {
+                        exotelWs.send(JSON.stringify({ event: 'clear', stream_sid: streamSid }));
+                      }
                     }
                   }
 
                   for (const part of content.modelTurn?.parts ?? []) {
-                    if (part.inlineData?.data && exotelWs.readyState === WebSocket.OPEN) {
+                    if (
+                      part.inlineData?.data &&
+                      exotelWs.readyState === WebSocket.OPEN &&
+                      endCallPhase !== 'waiting_playback_completion' &&
+                      endCallPhase !== 'closing'
+                    ) {
+                      if (currentTurnCustomerText || customerAudioActivityFrames >= 3) {
+                        customerSpeechTurns += 1;
+                        if (currentTurnCustomerText) {
+                          latestCustomerText = currentTurnCustomerText;
+                        }
+                        currentTurnCustomerText = '';
+                        customerAudioActivityFrames = 0;
+                      }
+                      agentAudioSentInCurrentTurn = true;
                       const pcm24k = Buffer.from(part.inlineData.data, 'base64');
                       const pcmExotel = resamplePcm16(pcm24k, 24000, exotelSampleRate);
                       for (const chunk of pcmChunker.push(pcmExotel)) {
@@ -2185,8 +2599,36 @@ async function startServer() {
 
                   if (content.turnComplete) {
                     const tail = pcmChunker.flush();
-                    if (tail) {
+                    if (tail && endCallPhase !== 'waiting_playback_completion' && endCallPhase !== 'closing') {
                       sendExotelAudioChunk(tail);
+                    }
+
+                    if (endCallPhase === 'awaiting_goodbye_turn') {
+                      // Only advance to playback drain after closing audio was actually produced in this turn
+                      if (agentAudioSentInCurrentTurn) {
+                        beginWaitingForGoodbyePlayback(endCallReason || 'conversation_completed');
+                      }
+                      return;
+                    }
+
+                    if (endCallPhase === 'active') {
+                      const transcriptCheck = detectConversationEndFromTranscript({
+                        latestCustomerText,
+                        latestAgentText,
+                        totalCustomerTurns: customerSpeechTurns,
+                      });
+                      if (transcriptCheck.shouldEnd && transcriptCheck.reason) {
+                        logConversationEnd(transcriptCheck.reason, 'transcript_detector');
+                        beginWaitingForGoodbyePlayback(transcriptCheck.reason);
+                        return;
+                      }
+                      // Normal turn finished: reset inactivity clock after queued audio drains
+                      lastActivityAtMs = Math.max(Date.now(), playbackDrainEndMs);
+                      if (agentAudioSentInCurrentTurn) {
+                        lastTurnSentAgentAudioAtMs = Date.now();
+                      }
+                      agentAudioSentInCurrentTurn = false;
+                      currentTurnAgentText = '';
                     }
                   }
                 },
@@ -2201,10 +2643,17 @@ async function startServer() {
                   const detail = `code=${closeEvt?.code ?? 'unknown'} reason=${closeEvt?.reason || 'none'}`;
                   recordVoicebotEvent('gemini_closed', detail);
                   console.log(`[Exotel Voicebot WS] Gemini Live closed (${detail})`);
-                  if (activeRecord && closeEvt?.reason) {
+                  if (activeRecord && closeEvt?.reason && endCallPhase === 'active') {
                     activeRecord.error = `Gemini Live closed (${detail})`;
                   }
                   liveSession = null;
+                  if (endCallPhase === 'awaiting_goodbye_turn') {
+                    if (agentAudioSentInCurrentTurn) {
+                      beginWaitingForGoodbyePlayback(endCallReason || 'gemini_closed_after_goodbye');
+                    } else {
+                      onGoodbyeAudioCompleted('safety_timeout');
+                    }
+                  }
                 },
               },
             });
@@ -2281,15 +2730,60 @@ async function startServer() {
       record.streamConnected = true;
       record.status = 'Calling';
 
+      // Automatic call-ending & playback synchronization state (mirrors Exotel lifecycle)
+      type DemoEndPhase = 'active' | 'awaiting_goodbye_turn' | 'waiting_playback_completion' | 'closing';
+      let endPhase: DemoEndPhase = 'active';
+      let endReason = '';
+      let endDetectedAtMs = 0;
+      let playbackDrainEndMs = 0;
+      let lastActivityAtMs = Date.now();
+      let agentAudioSentInCurrentTurn = false;
+      let lastTurnSentAgentAudioAtMs = 0;
+      let customerAudioActivityFrames = 0;
+      let customerSpeechTurns = 0;
+      let latestCustomerText = '';
+      let latestAgentText = '';
+      let currentTurnCustomerText = '';
+      let currentTurnAgentText = '';
+      let conversationEndLogged = false;
+      let goodbyeCompletedLogged = false;
+
+      let playbackFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+      let goodbyeSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const clearDemoTimers = () => {
+        if (playbackFallbackTimer) {
+          clearTimeout(playbackFallbackTimer);
+          playbackFallbackTimer = null;
+        }
+        if (goodbyeSafetyTimer) {
+          clearTimeout(goodbyeSafetyTimer);
+          goodbyeSafetyTimer = null;
+        }
+      };
+
       const sendJson = (payload: Record<string, unknown>) => {
         if (clientWs.readyState === WebSocket.OPEN) {
           clientWs.send(JSON.stringify(payload));
         }
       };
 
-      const cleanupAndFinalize = async (requestedStatus?: CallStatus) => {
+      const logDemoConversationEnd = (reason: string, source: string) => {
+        if (conversationEndLogged) return;
+        conversationEndLogged = true;
+        endReason = reason;
+        endDetectedAtMs = Date.now();
+        console.log(
+          `[Voice Demo Lifecycle] conversation_end callSid=${record.callSid} source=${source} reason=${reason} language=${record.language}`
+        );
+      };
+
+      const cleanupAndFinalize = async (requestedStatus?: CallStatus, closeReason?: string) => {
         if (isClosed) return;
         isClosed = true;
+        endPhase = 'closing';
+        clearInterval(inactivityCheckTimer);
+        clearDemoTimers();
         if (liveSession) {
           try {
             liveSession.close();
@@ -2305,14 +2799,88 @@ async function startServer() {
           type: 'finalized',
           historyEntry: toPublicHistoryEntry(record),
         });
+        console.log(
+          `[Voice Demo Lifecycle] call_ended callSid=${record.callSid} status=${record.status} reason=${endReason || closeReason || 'ended'} durationSeconds=${record.durationSeconds} turns=${record.transcript.length}`
+        );
+        if (clientWs.readyState === WebSocket.OPEN) {
+          try {
+            clientWs.close(1000, (closeReason || endReason || 'Call ended').slice(0, 100));
+          } catch {
+            // ignore
+          }
+        }
       };
+
+      const completeDemoGoodbyeAndDisconnect = async (
+        source: 'client_playback_complete' | 'playback_timer' | 'safety_timeout'
+      ) => {
+        if (goodbyeCompletedLogged || isClosed) return;
+        goodbyeCompletedLogged = true;
+        clearDemoTimers();
+        const waitedMs = endDetectedAtMs > 0 ? Math.max(0, Date.now() - endDetectedAtMs) : 0;
+        console.log(
+          `[Voice Demo Lifecycle] goodbye_audio_completed callSid=${record.callSid} source=${source} reason=${endReason || 'completed'} waitedMs=${waitedMs}`
+        );
+        await cleanupAndFinalize('Completed', endReason || 'conversation_completed');
+      };
+
+      const beginDemoPlaybackWait = (reason: string) => {
+        if (endPhase === 'waiting_playback_completion' || endPhase === 'closing' || isClosed) return;
+        endPhase = 'waiting_playback_completion';
+        if (!endReason) endReason = reason;
+        if (goodbyeSafetyTimer) {
+          clearTimeout(goodbyeSafetyTimer);
+          goodbyeSafetyTimer = null;
+        }
+        const waitMs = computeGoodbyePlaybackWaitMs({
+          playbackDrainEndMs,
+          nowMs: Date.now(),
+          safetyTailMs: 1400,
+        });
+        sendJson({ type: 'ending', reason: endReason });
+        playbackFallbackTimer = setTimeout(() => {
+          void completeDemoGoodbyeAndDisconnect('playback_timer');
+        }, waitMs);
+      };
+
+      const inactivityCheckTimer = setInterval(() => {
+        if (isClosed || endPhase !== 'active') return;
+        const nowMs = Date.now();
+        const effectiveLastActivity = Math.max(lastActivityAtMs, playbackDrainEndMs);
+        if (nowMs - effectiveLastActivity < CALL_INACTIVITY_TIMEOUT_MS) return;
+
+        logDemoConversationEnd('inactivity_timeout', 'inactivity_timer');
+        if (liveSession) {
+          endPhase = 'awaiting_goodbye_turn';
+          agentAudioSentInCurrentTurn = false;
+          currentTurnAgentText = '';
+          try {
+            liveSession.sendRealtimeInput({
+              text: buildInactivityClosingInstruction(record.language),
+            });
+          } catch {
+            void completeDemoGoodbyeAndDisconnect('safety_timeout');
+            return;
+          }
+          goodbyeSafetyTimer = setTimeout(() => {
+            if (agentAudioSentInCurrentTurn) {
+              beginDemoPlaybackWait('inactivity_timeout');
+            } else {
+              void completeDemoGoodbyeAndDisconnect('safety_timeout');
+            }
+          }, 8_000);
+        } else {
+          void completeDemoGoodbyeAndDisconnect('safety_timeout');
+        }
+      }, 2_000);
 
       try {
         const companyPart = record.company ? ` from ${record.company}` : '';
         const systemInstruction =
           `${record.systemPrompt}\n\n` +
           `Conversation language: ${record.language}. You are on a live outbound phone call with ${record.customerName}${companyPart}. ` +
-          `Speak naturally, politely, and concisely like a real Indian outbound calling representative. Wait for the customer to respond after your greeting.`;
+          `Speak naturally, politely, and concisely like a real Indian outbound calling representative. Wait for the customer to respond after your greeting.\n\n` +
+          buildCallTerminationInstruction(record.language);
 
         liveSession = await liveAi.live.connect({
           model: 'gemini-4-live',
@@ -2325,39 +2893,177 @@ async function startServer() {
             },
             inputAudioTranscription: {},
             outputAudioTranscription: {},
+            tools: [{ functionDeclarations: [END_CALL_TOOL] }],
             systemInstruction,
           },
           callbacks: {
             onmessage: (message: LiveServerMessage) => {
+              // Handle native end_call tool calls from Gemini Live
+              for (const call of message.toolCall?.functionCalls ?? []) {
+                if (call.name !== 'end_call') continue;
+                const args = (call.args && typeof call.args === 'object' ? call.args : {}) as {
+                  reason?: unknown;
+                };
+                const reason =
+                  typeof args.reason === 'string' && args.reason.trim()
+                    ? args.reason.trim().slice(0, 64)
+                    : 'conversation_completed';
+                const justFinishedSpeakingTurn =
+                  !agentAudioSentInCurrentTurn &&
+                  lastTurnSentAgentAudioAtMs > 0 &&
+                  Date.now() - lastTurnSentAgentAudioAtMs <= 3000;
+
+                logDemoConversationEnd(reason, 'tool_call');
+
+                if (endPhase === 'active') {
+                  if (justFinishedSpeakingTurn) {
+                    beginDemoPlaybackWait(reason);
+                  } else if (agentAudioSentInCurrentTurn) {
+                    // Wait for turnComplete so remaining closing audio chunks finish streaming before signaling 'ending'
+                    endPhase = 'awaiting_goodbye_turn';
+                    goodbyeSafetyTimer = setTimeout(() => {
+                      beginDemoPlaybackWait(reason);
+                    }, 6_000);
+                  } else {
+                    endPhase = 'awaiting_goodbye_turn';
+                    if (liveSession && call.id) {
+                      try {
+                        liveSession.sendToolResponse({
+                          functionResponses: [
+                            {
+                              id: call.id,
+                              name: call.name,
+                              response: {
+                                status: 'speak_closing_now',
+                                message: `Speak ONE short polite closing sentence in ${record.language} now, then stop. Do not ask any questions.`,
+                              },
+                            },
+                          ],
+                        });
+                      } catch {
+                        void completeDemoGoodbyeAndDisconnect('safety_timeout');
+                        continue;
+                      }
+                    }
+                    goodbyeSafetyTimer = setTimeout(() => {
+                      if (agentAudioSentInCurrentTurn) {
+                        beginDemoPlaybackWait(reason);
+                      } else {
+                        void completeDemoGoodbyeAndDisconnect('safety_timeout');
+                      }
+                    }, 8_000);
+                  }
+                }
+              }
+
               const content = message.serverContent;
               if (!content) return;
 
               if (content.inputTranscription?.text) {
-                appendTranscriptTurn(record, 'customer', content.inputTranscription.text);
-                sendJson({ type: 'transcript', transcript: record.transcript });
+                const rawChunk = content.inputTranscription.text;
+                if (rawChunk.trim()) {
+                  lastActivityAtMs = Date.now();
+                  appendTranscriptTurn(record, 'customer', rawChunk, { exactFragment: true });
+                  currentTurnCustomerText = mergeTranscriptionChunk(currentTurnCustomerText, rawChunk);
+                  latestCustomerText = currentTurnCustomerText.trim();
+                  if (currentTurnAgentText) {
+                    currentTurnAgentText = '';
+                  }
+                  sendJson({ type: 'transcript', transcript: record.transcript });
+                }
               }
               if (content.outputTranscription?.text) {
-                appendTranscriptTurn(record, 'agent', content.outputTranscription.text);
-                sendJson({ type: 'transcript', transcript: record.transcript });
+                const rawChunk = content.outputTranscription.text;
+                if (rawChunk.trim()) {
+                  if (currentTurnCustomerText || customerAudioActivityFrames >= 3) {
+                    customerSpeechTurns += 1;
+                    if (currentTurnCustomerText.trim()) {
+                      latestCustomerText = currentTurnCustomerText.trim();
+                    }
+                    currentTurnCustomerText = '';
+                    customerAudioActivityFrames = 0;
+                  }
+                  appendTranscriptTurn(record, 'agent', rawChunk, { exactFragment: true });
+                  currentTurnAgentText = mergeTranscriptionChunk(currentTurnAgentText, rawChunk);
+                  latestAgentText = currentTurnAgentText.trim();
+                  sendJson({ type: 'transcript', transcript: record.transcript });
+                }
               }
               if (content.interrupted) {
-                sendJson({ type: 'interrupted' });
+                if (endPhase === 'active') {
+                  playbackDrainEndMs = Date.now();
+                  agentAudioSentInCurrentTurn = false;
+                  sendJson({ type: 'interrupted' });
+                }
               }
 
               for (const part of content.modelTurn?.parts ?? []) {
-                if (part.inlineData?.data) {
+                if (
+                  part.inlineData?.data &&
+                  endPhase !== 'waiting_playback_completion' &&
+                  endPhase !== 'closing'
+                ) {
+                  if (currentTurnCustomerText || customerAudioActivityFrames >= 3) {
+                    customerSpeechTurns += 1;
+                    if (currentTurnCustomerText) {
+                      latestCustomerText = currentTurnCustomerText;
+                    }
+                    currentTurnCustomerText = '';
+                    customerAudioActivityFrames = 0;
+                  }
+                  agentAudioSentInCurrentTurn = true;
+                  const pcmBytesLen = Buffer.from(part.inlineData.data, 'base64').byteLength;
+                  const chunkMs = Math.round((pcmBytesLen / (24000 * 2)) * 1000);
+                  playbackDrainEndMs = Math.max(Date.now(), playbackDrainEndMs) + chunkMs;
                   sendJson({ type: 'audio', data: part.inlineData.data });
+                }
+              }
+
+              if (content.turnComplete) {
+                if (endPhase === 'awaiting_goodbye_turn') {
+                  if (agentAudioSentInCurrentTurn) {
+                    beginDemoPlaybackWait(endReason || 'conversation_completed');
+                  }
+                  return;
+                }
+
+                if (endPhase === 'active') {
+                  const transcriptCheck = detectConversationEndFromTranscript({
+                    latestCustomerText,
+                    latestAgentText,
+                    totalCustomerTurns: customerSpeechTurns,
+                  });
+                  if (transcriptCheck.shouldEnd && transcriptCheck.reason) {
+                    logDemoConversationEnd(transcriptCheck.reason, 'transcript_detector');
+                    beginDemoPlaybackWait(transcriptCheck.reason);
+                    return;
+                  }
+                  lastActivityAtMs = Math.max(Date.now(), playbackDrainEndMs);
+                  if (agentAudioSentInCurrentTurn) {
+                    lastTurnSentAgentAudioAtMs = Date.now();
+                  }
+                  agentAudioSentInCurrentTurn = false;
+                  currentTurnAgentText = '';
                 }
               }
             },
             onerror: (err: unknown) => {
               const errMsg = err instanceof Error ? err.message : 'Gemini Live voice stream error';
               console.error('[Voice Demo WS] Gemini error:', errMsg);
-              record.error = errMsg;
-              sendJson({ type: 'error', message: errMsg });
+              if (endPhase === 'active') {
+                record.error = errMsg;
+                sendJson({ type: 'error', message: errMsg });
+              }
             },
             onclose: () => {
-              if (!isClosed) {
+              liveSession = null;
+              if (endPhase === 'awaiting_goodbye_turn') {
+                if (agentAudioSentInCurrentTurn) {
+                  beginDemoPlaybackWait(endReason || 'gemini_closed_after_goodbye');
+                } else {
+                  void completeDemoGoodbyeAndDisconnect('safety_timeout');
+                }
+              } else if (!isClosed && endPhase === 'active') {
                 sendJson({ type: 'status', status: 'ended' });
               }
             },
@@ -2379,8 +3085,7 @@ async function startServer() {
         const errMsg = err instanceof Error ? err.message : 'Unable to start Gemini Live voice session.';
         record.error = errMsg;
         sendJson({ type: 'error', message: errMsg });
-        await cleanupAndFinalize('Failed');
-        clientWs.close(1011, 'Voice session initialization failed');
+        await cleanupAndFinalize('Failed', 'init_failed');
         return;
       }
 
@@ -2391,36 +3096,61 @@ async function startServer() {
             data?: string;
             text?: string;
           };
-          if (msg.type === 'audio' && liveSession && typeof msg.data === 'string' && msg.data.length > 0) {
+          if (
+            msg.type === 'audio' &&
+            liveSession &&
+            typeof msg.data === 'string' &&
+            msg.data.length > 0 &&
+            endPhase === 'active'
+          ) {
+            const pcmBuf = Buffer.from(msg.data, 'base64');
+            if (computePcm16Rms(pcmBuf) >= VOICE_ACTIVITY_RMS_THRESHOLD) {
+              const nowMs = Date.now();
+              lastActivityAtMs = nowMs;
+              if (nowMs >= playbackDrainEndMs - 200) {
+                customerAudioActivityFrames += 1;
+              }
+            }
             liveSession.sendRealtimeInput({
               audio: {
                 data: msg.data,
                 mimeType: 'audio/pcm;rate=16000',
               },
             });
-          } else if (msg.type === 'text' && liveSession && typeof msg.text === 'string') {
+          } else if (
+            msg.type === 'text' &&
+            liveSession &&
+            typeof msg.text === 'string' &&
+            endPhase === 'active'
+          ) {
             const clean = msg.text.trim().slice(0, 600);
             if (clean) {
+              lastActivityAtMs = Date.now();
+              currentTurnCustomerText = `${currentTurnCustomerText} ${clean}`.trim();
+              latestCustomerText = currentTurnCustomerText;
+              customerSpeechTurns += 1;
               appendTranscriptTurn(record, 'customer', clean);
               sendJson({ type: 'transcript', transcript: record.transcript });
               liveSession.sendRealtimeInput({ text: clean });
             }
-          } else if (msg.type === 'end') {
-            await cleanupAndFinalize('Completed');
-            if (clientWs.readyState === WebSocket.OPEN) {
-              clientWs.close(1000, 'Call ended');
+          } else if (msg.type === 'playback_complete') {
+            if (endPhase === 'waiting_playback_completion') {
+              await completeDemoGoodbyeAndDisconnect('client_playback_complete');
             }
+          } else if (msg.type === 'end') {
+            await cleanupAndFinalize('Completed', 'user_ended');
           }
         } catch (err) {
           console.error('[Voice Demo WS] Message error:', err);
         }
       });
 
-      clientWs.on('close', () => {
-        void cleanupAndFinalize('Completed');
+      clientWs.on('close', (code) => {
+        console.log(`[Voice Demo Lifecycle] websocket_closed callSid=${record.callSid} code=${code}`);
+        void cleanupAndFinalize('Completed', `ws_close_${code}`);
       });
       clientWs.on('error', () => {
-        void cleanupAndFinalize('Failed');
+        void cleanupAndFinalize('Failed', 'ws_error');
       });
     }
   );

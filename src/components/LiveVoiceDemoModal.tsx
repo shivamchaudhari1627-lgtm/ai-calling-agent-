@@ -87,8 +87,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
     setAgentSpeaking(false);
   };
 
-  const cleanupAudioHardware = () => {
-    stopAllPlayback();
+  const stopMicInput = () => {
     if (processorRef.current) {
       try {
         processorRef.current.disconnect();
@@ -105,6 +104,12 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
       void inputAudioCtxRef.current.close().catch(() => {});
       inputAudioCtxRef.current = null;
     }
+    setMicLevel(0);
+  };
+
+  const cleanupAudioHardware = () => {
+    stopAllPlayback();
+    stopMicInput();
     if (outputAudioCtxRef.current) {
       void outputAudioCtxRef.current.close().catch(() => {});
       outputAudioCtxRef.current = null;
@@ -274,6 +279,25 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
           stopAllPlayback();
         } else if (msg.type === 'transcript' && Array.isArray(msg.transcript)) {
           setTranscript(msg.transcript);
+        } else if (msg.type === 'ending') {
+          if (!endingRef.current) {
+            endingRef.current = true;
+            setConnectionState('ending');
+            setStatusNote('Conversation complete — finishing closing audio...');
+            stopMicInput();
+            const notifyPlaybackDone = () => {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'playback_complete' }));
+              }
+            };
+            const ctx = outputAudioCtxRef.current;
+            const remainingSec =
+              ctx && nextStartTimeRef.current > ctx.currentTime
+                ? nextStartTimeRef.current - ctx.currentTime
+                : 0;
+            const waitMs = Math.max(400, Math.min(8000, Math.round(remainingSec * 1000) + 350));
+            window.setTimeout(notifyPlaybackDone, waitMs);
+          }
         } else if (msg.type === 'error') {
           setErrorMessage(msg.message || 'Voice stream encountered an error.');
           setConnectionState('error');
