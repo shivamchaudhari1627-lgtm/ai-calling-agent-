@@ -3,10 +3,14 @@ import { Mic, PhoneOutgoing, ShieldCheck, X } from 'lucide-react';
 import type { ConversationLanguage, SheetCustomer } from '../types/calling';
 
 export type CallDeliveryChannel = 'phone' | 'voice-demo';
+export type BulkDispatchMode = 'simultaneous' | 'sequential';
 
 export interface OutboundAuthRequest {
   mode: 'single' | 'retry' | 'bulk';
   defaultChannel: CallDeliveryChannel;
+  defaultBulkMode?: BulkDispatchMode;
+  groupLabel?: string;
+  includePreviouslyCalled?: boolean;
   exotelConfigured: boolean;
   geminiConfigured: boolean;
   customers: SheetCustomer[];
@@ -14,7 +18,7 @@ export interface OutboundAuthRequest {
   sheetTab: string;
   language: ConversationLanguage;
   voiceName: string;
-  onConfirm: (channel: CallDeliveryChannel) => Promise<void>;
+  onConfirm: (channel: CallDeliveryChannel, bulkMode?: BulkDispatchMode) => Promise<void>;
 }
 
 interface CallAuthModalProps {
@@ -24,6 +28,7 @@ interface CallAuthModalProps {
 
 export const CallAuthModal: React.FC<CallAuthModalProps> = ({ request, onClose }) => {
   const [channel, setChannel] = useState<CallDeliveryChannel>('phone');
+  const [bulkMode, setBulkMode] = useState<BulkDispatchMode>('simultaneous');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -32,6 +37,7 @@ export const CallAuthModal: React.FC<CallAuthModalProps> = ({ request, onClose }
     setError(null);
     if (request.mode === 'bulk') {
       setChannel('phone');
+      setBulkMode(request.defaultBulkMode ?? 'simultaneous');
     } else if (request.defaultChannel === 'phone' && !request.exotelConfigured && request.geminiConfigured) {
       setChannel('voice-demo');
     } else {
@@ -45,9 +51,12 @@ export const CallAuthModal: React.FC<CallAuthModalProps> = ({ request, onClose }
   const isRetry = request.mode === 'retry';
   const isVoiceDemo = !isBulk && channel === 'voice-demo';
   const firstCustomer = request.customers[0];
+  const memberNoun = request.customers.length === 1 ? 'Member' : 'Members';
 
   const title = isBulk
-    ? `Authorize Bulk Calling (${request.customers.length} Eligible Customers)`
+    ? request.groupLabel
+      ? `Authorize Calling ${request.groupLabel} (${request.customers.length} ${memberNoun})`
+      : `Authorize Bulk Calling (${request.customers.length} Eligible Customers)`
     : isVoiceDemo
       ? `Start Live Voice Demo for ${firstCustomer?.name || 'Customer'}`
       : isRetry
@@ -55,7 +64,9 @@ export const CallAuthModal: React.FC<CallAuthModalProps> = ({ request, onClose }
         : `Confirm Outbound AI Call`;
 
   const description = isBulk
-    ? `Each customer will be re-verified against your live Google Sheet ("${request.sheetTitle}" / ${request.sheetTab}) before dialing, and their Call Status column will be updated automatically after every call.`
+    ? bulkMode === 'simultaneous'
+      ? `All ${request.customers.length} verified ${request.groupLabel ? `${request.groupLabel.toLowerCase()} ` : ''}members from "${request.sheetTitle}" (${request.sheetTab}) will be dialed simultaneously (up to 5 active calls at a time), and each Call Status row will update automatically in your Google Sheet.`
+      : `Each member from "${request.sheetTitle}" (${request.sheetTab}) will be re-verified against your live Google Sheet and dialed one-by-one with your configured inter-call gap, updating Call Status automatically after every call.`
     : isVoiceDemo
       ? `Verifies Row #${firstCustomer?.rowNumber} in your live Google Sheet, then opens a real-time ${request.language} AI voice call directly in your browser speakers and microphone. When you end the call, the AI summary and status write back to "${request.sheetTab}".`
       : isRetry
@@ -66,7 +77,7 @@ export const CallAuthModal: React.FC<CallAuthModalProps> = ({ request, onClose }
     setSubmitting(true);
     setError(null);
     try {
-      await request.onConfirm(isBulk ? 'phone' : channel);
+      await request.onConfirm(isBulk ? 'phone' : channel, isBulk ? bulkMode : undefined);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to start call.');
@@ -105,7 +116,7 @@ export const CallAuthModal: React.FC<CallAuthModalProps> = ({ request, onClose }
         </div>
 
         <div className="px-5 py-4 space-y-4">
-          {!isBulk && (
+          {!isBulk ? (
             <div className="grid grid-cols-2 gap-2 rounded-md bg-zinc-100 p-1">
               <button
                 type="button"
@@ -134,6 +145,33 @@ export const CallAuthModal: React.FC<CallAuthModalProps> = ({ request, onClose }
                 Live Voice (Browser)
               </button>
             </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-2 rounded-md bg-zinc-100 p-1">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setBulkMode('simultaneous')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium transition-colors ${
+                  bulkMode === 'simultaneous'
+                    ? 'bg-white text-zinc-900 shadow-xs'
+                    : 'text-zinc-600 hover:text-zinc-900'
+                }`}
+              >
+                Call All At Once
+              </button>
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setBulkMode('sequential')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium transition-colors ${
+                  bulkMode === 'sequential'
+                    ? 'bg-white text-zinc-900 shadow-xs'
+                    : 'text-zinc-600 hover:text-zinc-900'
+                }`}
+              >
+                One-by-One (With Gap)
+              </button>
+            </div>
           )}
 
           <p className="text-sm text-zinc-600 leading-relaxed">{description}</p>
@@ -151,6 +189,16 @@ export const CallAuthModal: React.FC<CallAuthModalProps> = ({ request, onClose }
                 {request.language} · {request.voiceName}
               </span>
             </div>
+
+            {isBulk && request.groupLabel && (
+              <div className="flex items-center justify-between gap-4">
+                <span className="text-zinc-500">Selected Group</span>
+                <span className="font-medium text-zinc-900">
+                  {request.groupLabel}
+                  {request.includePreviouslyCalled ? ' (incl. previously called)' : ' (pending only)'}
+                </span>
+              </div>
+            )}
 
             {!isBulk && firstCustomer && (
               <>
@@ -172,20 +220,29 @@ export const CallAuthModal: React.FC<CallAuthModalProps> = ({ request, onClose }
             {isBulk && (
               <div className="border-t border-zinc-200 pt-2">
                 <div className="text-zinc-500 mb-1.5">
-                  Customers queued ({request.customers.length}):
+                  Members queued ({request.customers.length}):
                 </div>
-                <div className="max-h-28 overflow-y-auto space-y-1 font-mono text-[11px] text-zinc-700">
-                  {request.customers.slice(0, 8).map((c) => (
-                    <div key={c.id} className="flex items-center justify-between gap-2">
-                      <span className="truncate font-sans text-zinc-800">
-                        #{c.rowNumber} {c.name || 'Unnamed'}
-                      </span>
-                      <span className="tabular-nums shrink-0">{c.normalizedPhone}</span>
-                    </div>
-                  ))}
-                  {request.customers.length > 8 && (
+                <div className="max-h-32 overflow-y-auto space-y-1 font-mono text-[11px] text-zinc-700">
+                  {request.customers.slice(0, 10).map((c) => {
+                    const groupTag =
+                      c.gender === 'male' ? 'Men' : c.gender === 'female' ? 'Women' : '';
+                    return (
+                      <div key={c.id} className="flex items-center justify-between gap-2">
+                        <span className="truncate font-sans text-zinc-800">
+                          #{c.rowNumber} {c.name || 'Unnamed'}
+                          {groupTag && (
+                            <span className="ml-1.5 text-[10px] text-zinc-500">
+                              · {groupTag}
+                            </span>
+                          )}
+                        </span>
+                        <span className="tabular-nums shrink-0">{c.normalizedPhone}</span>
+                      </div>
+                    );
+                  })}
+                  {request.customers.length > 10 && (
                     <div className="font-sans text-zinc-500 pt-1">
-                      +{request.customers.length - 8} more verified sheet rows
+                      +{request.customers.length - 10} more verified sheet rows
                     </div>
                   )}
                 </div>
@@ -223,7 +280,9 @@ export const CallAuthModal: React.FC<CallAuthModalProps> = ({ request, onClose }
             {submitting
               ? 'Verifying Sheet...'
               : isBulk
-                ? `Start Calling (${request.customers.length})`
+                ? bulkMode === 'simultaneous'
+                  ? `Call ${request.groupLabel || 'All'} Now (${request.customers.length})`
+                  : `Start Calling (${request.customers.length})`
                 : isVoiceDemo
                   ? 'Start Live Voice Demo'
                   : isRetry

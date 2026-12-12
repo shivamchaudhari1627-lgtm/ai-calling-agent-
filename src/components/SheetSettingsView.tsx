@@ -57,6 +57,7 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
   const detectedMappings = columnMap
     ? [
         { label: 'Customer Name', index: columnMap.nameIndex },
+        { label: 'Gender / Group', index: columnMap.genderIndex },
         { label: 'Phone Number', index: columnMap.phoneIndex },
         { label: 'Email', index: columnMap.emailIndex },
         { label: 'Company Name', index: columnMap.companyIndex },

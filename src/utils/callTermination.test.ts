@@ -10,6 +10,7 @@ import {
   isAgentDecisiveFarewell,
   isAgentPoliteClosing,
   isAgentStillAsking,
+  isCustomerExplicitHangupRequest,
   isCustomerFarewellOrCompletion,
   MAX_INACTIVITY_TIMEOUT_MS,
   mergeTranscriptionChunk,
@@ -157,6 +158,53 @@ test('detectConversationEndFromTranscript supports English, Hindi, and Hinglish 
       totalCustomerTurns: 2,
     }).shouldEnd,
     false
+  );
+});
+
+test('isCustomerExplicitHangupRequest and sticky explicit hang-up end calls across English, Hinglish, and Hindi', () => {
+  for (const phrase of [
+    'Please hang up the call',
+    'You can hang up now',
+    'Disconnect the call',
+    'End the call please',
+    'Call cut kar do',
+    'Call kaat dijiye',
+    'Phone rakh do',
+    'Band karo call',
+    'ठीक है कॉल काट दो',
+    'कॉल कट कर दो',
+    'फोन बंद कर दीजिए',
+    'रख दो अब',
+  ]) {
+    assert.equal(isCustomerExplicitHangupRequest(phrase), true, `Expected hang-up match for: ${phrase}`);
+  }
+
+  // Non-hangup utterances must not false-positive
+  assert.equal(isCustomerExplicitHangupRequest('Tell me more about your product'), false);
+  assert.equal(isCustomerExplicitHangupRequest('Haan ji boliye'), false);
+
+  // Explicit hangup succeeds even if trailing echo overwrote latestCustomerText or outputTranscription was empty
+  assert.deepEqual(
+    detectConversationEndFromTranscript({
+      latestCustomerText: 'uh',
+      latestAgentText: '',
+      totalCustomerTurns: 1,
+      customerExplicitHangupRequested: true,
+      agentAudioSent: true,
+    }),
+    { shouldEnd: true, reason: 'customer_requested_hangup' }
+  );
+
+  // Explicit hangup succeeds even if agent's closing had a rising-intonation question mark
+  assert.deepEqual(
+    detectConversationEndFromTranscript({
+      latestCustomerText: 'Please hang up the call',
+      latestAgentText: 'Sure, ending the call now, anything else?',
+      totalCustomerTurns: 1,
+      customerExplicitHangupRequested: true,
+      agentAudioSent: true,
+    }),
+    { shouldEnd: true, reason: 'customer_requested_hangup' }
   );
 });
 

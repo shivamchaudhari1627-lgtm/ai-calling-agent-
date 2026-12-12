@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import crypto from 'crypto';
+import fs from 'fs';
 import express from 'express';
 import http from 'http';
 import path from 'path';
@@ -36,6 +37,7 @@ import {
   computePcm16Rms,
   detectConversationEndFromTranscript,
   GOODBYE_MARK_NAME,
+  isCustomerExplicitHangupRequest,
   mergeTranscriptionChunk,
   parseInactivityTimeoutMs,
 } from './src/utils/callTermination.ts';
@@ -209,6 +211,16 @@ function storeCallRecord(record: InternalCallRecord): void {
   }
 }
 
+const FIREBASE_WEB_API_KEY: string = (() => {
+  try {
+    const cfgPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { apiKey?: unknown };
+    return typeof raw.apiKey === 'string' ? raw.apiKey.trim() : '';
+  } catch {
+    return '';
+  }
+})();
+
 async function verifyGoogleAccessToken(accessToken: string): Promise<VerifiedGoogleUser | null> {
   if (!accessToken || accessToken.length < 20 || accessToken.length > 4096) {
     return null;
@@ -266,6 +278,43 @@ async function verifyGoogleAccessToken(accessToken: string): Promise<VerifiedGoo
         if (candidateSub) {
           verifiedSub = candidateSub;
           verifiedEmail = typeof info.email === 'string' ? info.email : undefined;
+        }
+      }
+    } catch {
+      // ignore network failure
+    }
+  }
+
+  // Fallback for permanently persisted Firebase Auth ID tokens (used for non-Sheets endpoints across reloads)
+  if (!verifiedSub && FIREBASE_WEB_API_KEY && accessToken.split('.').length === 3) {
+    try {
+      const fbRes = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ idToken: accessToken }),
+        }
+      );
+      if (fbRes.ok) {
+        const fbData = (await fbRes.json().catch(() => ({}))) as {
+          users?: Array<{
+            localId?: unknown;
+            email?: unknown;
+            providerUserInfo?: Array<{ providerId?: unknown; rawId?: unknown }>;
+          }>;
+        };
+        const fbUser = Array.isArray(fbData.users) ? fbData.users[0] : undefined;
+        const googleProvider = fbUser?.providerUserInfo?.find((p) => p.providerId === 'google.com');
+        const candidateSub =
+          typeof googleProvider?.rawId === 'string' && googleProvider.rawId.trim()
+            ? googleProvider.rawId.trim()
+            : typeof fbUser?.localId === 'string' && fbUser.localId.trim()
+              ? fbUser.localId.trim()
+              : '';
+        if (candidateSub) {
+          verifiedSub = candidateSub;
+          verifiedEmail = typeof fbUser?.email === 'string' ? fbUser.email : undefined;
         }
       }
     } catch {
@@ -1954,11 +2003,13 @@ async function startServer() {
     let conversationEndLogged = false;
     let goodbyeAudioCompletedLogged = false;
     let wsCloseInitiated = false;
+    let customerExplicitHangupRequested = false;
 
     let playbackFallbackTimer: ReturnType<typeof setTimeout> | null = null;
     let goodbyeSafetyTimer: ReturnType<typeof setTimeout> | null = null;
     let markCloseCushionTimer: ReturnType<typeof setTimeout> | null = null;
     let forceTerminateTimer: ReturnType<typeof setTimeout> | null = null;
+    let hangupFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
     const clearTerminationTimers = () => {
       if (playbackFallbackTimer) {
@@ -1976,6 +2027,10 @@ async function startServer() {
       if (forceTerminateTimer) {
         clearTimeout(forceTerminateTimer);
         forceTerminateTimer = null;
+      }
+      if (hangupFallbackTimer) {
+        clearTimeout(hangupFallbackTimer);
+        hangupFallbackTimer = null;
       }
     };
 
@@ -2293,6 +2348,9 @@ async function startServer() {
 
           const isLocalCandidate = (r: InternalCallRecord | undefined): r is InternalCallRecord =>
             Boolean(r && !r.terminal && r.subdomain !== 'voice-demo');
+          const isUnattachedLocalCandidate = (
+            r: InternalCallRecord | undefined
+          ): r is InternalCallRecord => Boolean(isLocalCandidate(r) && !r.streamConnected);
 
           let matched: InternalCallRecord | null = null;
           if (startMeta.callSid && isLocalCandidate(callRecords.get(startMeta.callSid))) {
@@ -2301,7 +2359,7 @@ async function startServer() {
             matched =
               Array.from(callRecords.values()).find(
                 (r) =>
-                  isLocalCandidate(r) &&
+                  isUnattachedLocalCandidate(r) &&
                   r.rowNumber === parsedCustom.rowNumber &&
                   r.phone === parsedCustom.phone
               ) ?? null;
@@ -2311,7 +2369,7 @@ async function startServer() {
               Array.from(callRecords.values())
                 .filter(
                   (r) =>
-                    isLocalCandidate(r) &&
+                    isUnattachedLocalCandidate(r) &&
                     nowMs - r.startedAtMs <= 5 * 60_000 &&
                     (r.phone === normFrom || r.phone === normTo)
                 )
@@ -2321,7 +2379,7 @@ async function startServer() {
             const nowMs = Date.now();
             matched =
               Array.from(callRecords.values())
-                .filter((r) => isLocalCandidate(r) && nowMs - r.startedAtMs <= 180_000)
+                .filter((r) => isUnattachedLocalCandidate(r) && nowMs - r.startedAtMs <= 180_000)
                 .sort((a, b) => b.startedAtMs - a.startedAtMs)[0] ?? null;
           }
 
@@ -2542,6 +2600,37 @@ async function startServer() {
                       if (currentTurnAgentText) {
                         currentTurnAgentText = '';
                       }
+                      // Sticky explicit hang-up detection: once the receiver asks to hang up / cut the call,
+                      // never let subsequent PSTN echo/noise overwrite the request, and arm a safety cutoff.
+                      if (
+                        endCallPhase === 'active' &&
+                        !customerExplicitHangupRequested &&
+                        isCustomerExplicitHangupRequest(currentTurnCustomerText)
+                      ) {
+                        customerExplicitHangupRequested = true;
+                        const sidLabel = activeRecord?.callSid || 'unknown';
+                        console.log(
+                          `[Exotel Lifecycle] explicit_hangup_request_detected callSid=${sidLabel} text=${JSON.stringify(currentTurnCustomerText.trim().slice(0, 120))}`
+                        );
+                        recordVoicebotEvent(
+                          'explicit_hangup_detected',
+                          `callSid=${sidLabel} text=${currentTurnCustomerText.trim().slice(0, 80)}`
+                        );
+                        if (hangupFallbackTimer) {
+                          clearTimeout(hangupFallbackTimer);
+                        }
+                        hangupFallbackTimer = setTimeout(() => {
+                          if (isClosed || endCallPhase === 'waiting_playback_completion' || endCallPhase === 'closing') {
+                            return;
+                          }
+                          logConversationEnd('customer_requested_hangup', 'explicit_hangup_timeout');
+                          if (agentAudioSentInCurrentTurn || playbackDrainEndMs > Date.now()) {
+                            beginWaitingForGoodbyePlayback('customer_requested_hangup');
+                          } else {
+                            onGoodbyeAudioCompleted('safety_timeout');
+                          }
+                        }, 9_000);
+                      }
                     }
                   }
 
@@ -2563,7 +2652,8 @@ async function startServer() {
                   }
 
                   if (content.interrupted) {
-                    if (endCallPhase === 'active') {
+                    // Do not let PSTN echo/noise interrupt the agent's final goodbye after customer asked to hang up
+                    if (endCallPhase === 'active' && !(customerExplicitHangupRequested && agentAudioSentInCurrentTurn)) {
                       pcmChunker.clear();
                       playbackDrainEndMs = Date.now();
                       agentAudioSentInCurrentTurn = false;
@@ -2616,9 +2706,14 @@ async function startServer() {
                         latestCustomerText,
                         latestAgentText,
                         totalCustomerTurns: customerSpeechTurns,
+                        customerExplicitHangupRequested,
+                        agentAudioSent: agentAudioSentInCurrentTurn,
                       });
                       if (transcriptCheck.shouldEnd && transcriptCheck.reason) {
-                        logConversationEnd(transcriptCheck.reason, 'transcript_detector');
+                        logConversationEnd(
+                          transcriptCheck.reason,
+                          customerExplicitHangupRequested ? 'explicit_hangup_detector' : 'transcript_detector'
+                        );
                         beginWaitingForGoodbyePlayback(transcriptCheck.reason);
                         return;
                       }
@@ -2747,9 +2842,11 @@ async function startServer() {
       let currentTurnAgentText = '';
       let conversationEndLogged = false;
       let goodbyeCompletedLogged = false;
+      let customerExplicitHangupRequested = false;
 
       let playbackFallbackTimer: ReturnType<typeof setTimeout> | null = null;
       let goodbyeSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+      let hangupFallbackTimer: ReturnType<typeof setTimeout> | null = null;
 
       const clearDemoTimers = () => {
         if (playbackFallbackTimer) {
@@ -2759,6 +2856,10 @@ async function startServer() {
         if (goodbyeSafetyTimer) {
           clearTimeout(goodbyeSafetyTimer);
           goodbyeSafetyTimer = null;
+        }
+        if (hangupFallbackTimer) {
+          clearTimeout(hangupFallbackTimer);
+          hangupFallbackTimer = null;
         }
       };
 
@@ -2970,6 +3071,25 @@ async function startServer() {
                     currentTurnAgentText = '';
                   }
                   sendJson({ type: 'transcript', transcript: record.transcript });
+                  if (
+                    endPhase === 'active' &&
+                    !customerExplicitHangupRequested &&
+                    isCustomerExplicitHangupRequest(currentTurnCustomerText)
+                  ) {
+                    customerExplicitHangupRequested = true;
+                    if (hangupFallbackTimer) clearTimeout(hangupFallbackTimer);
+                    hangupFallbackTimer = setTimeout(() => {
+                      if (isClosed || endPhase === 'waiting_playback_completion' || endPhase === 'closing') {
+                        return;
+                      }
+                      logDemoConversationEnd('customer_requested_hangup', 'explicit_hangup_timeout');
+                      if (agentAudioSentInCurrentTurn || playbackDrainEndMs > Date.now()) {
+                        beginDemoPlaybackWait('customer_requested_hangup');
+                      } else {
+                        void completeDemoGoodbyeAndDisconnect('safety_timeout');
+                      }
+                    }, 9_000);
+                  }
                 }
               }
               if (content.outputTranscription?.text) {
@@ -2990,7 +3110,7 @@ async function startServer() {
                 }
               }
               if (content.interrupted) {
-                if (endPhase === 'active') {
+                if (endPhase === 'active' && !(customerExplicitHangupRequested && agentAudioSentInCurrentTurn)) {
                   playbackDrainEndMs = Date.now();
                   agentAudioSentInCurrentTurn = false;
                   sendJson({ type: 'interrupted' });
@@ -3032,9 +3152,14 @@ async function startServer() {
                     latestCustomerText,
                     latestAgentText,
                     totalCustomerTurns: customerSpeechTurns,
+                    customerExplicitHangupRequested,
+                    agentAudioSent: agentAudioSentInCurrentTurn,
                   });
                   if (transcriptCheck.shouldEnd && transcriptCheck.reason) {
-                    logDemoConversationEnd(transcriptCheck.reason, 'transcript_detector');
+                    logDemoConversationEnd(
+                      transcriptCheck.reason,
+                      customerExplicitHangupRequested ? 'explicit_hangup_detector' : 'transcript_detector'
+                    );
                     beginDemoPlaybackWait(transcriptCheck.reason);
                     return;
                   }

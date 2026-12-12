@@ -8,12 +8,15 @@ export type CallStatus =
 
 export type ConversationLanguage = 'Hindi' | 'English' | 'Hinglish';
 
+export type MemberGender = 'male' | 'female' | 'unknown';
+
 export interface SheetColumnMap {
   nameIndex: number;
   phoneIndex: number;
   emailIndex: number;
   companyIndex: number;
   locationIndex: number;
+  genderIndex: number;
   statusIndex: number;
   dndIndex: number;
   consentIndex: number;
@@ -33,6 +36,8 @@ export interface SheetCustomer {
   email: string;
   company: string;
   location: string;
+  gender: MemberGender;
+  genderSource: 'column' | 'salutation' | 'name' | 'notes' | 'unknown';
   status: CallStatus;
   dndBlocked: boolean;
   dndReason: string | null;

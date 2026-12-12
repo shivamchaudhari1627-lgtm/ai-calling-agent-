@@ -20,7 +20,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
     return (
       <div className="flex items-center justify-between gap-2 rounded-md border border-zinc-200 bg-zinc-50 px-3 py-2">
         <div className="min-w-0">
-          <div className="text-[11px] font-medium text-zinc-500">Google Account</div>
+          <div className="text-[11px] font-medium text-zinc-500">Signed in (stays logged in)</div>
           <div className="truncate text-xs font-medium text-zinc-900" title={userEmail}>
             {userEmail}
           </div>
@@ -29,6 +29,7 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
           type="button"
           onClick={onSignOut}
           aria-label="Sign out of Google"
+          title="Log out"
           className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 transition-colors"
         >
           <LogOut className="h-3.5 w-3.5" />

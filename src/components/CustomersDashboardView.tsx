@@ -4,21 +4,34 @@ import {
   Loader2,
   Mic,
   PhoneCall,
-  Play,
+  PhoneOutgoing,
   RefreshCw,
   RotateCcw,
   Search,
   Square,
+  Users,
 } from 'lucide-react';
 import type {
   AgentConfig,
   CallStatus,
+  MemberGender,
   ServerCapabilities,
   SheetColumnMap,
   SheetCustomer,
 } from '../types/calling';
 import { CALL_STATUSES } from '../utils/sheetSchema';
+import {
+  getCallGroupLabel,
+  selectCallableGroupCustomers,
+  type CallGroupTarget,
+} from '../utils/memberGrouping';
 import { GoogleSignInButton } from './GoogleSignInButton';
+
+export interface GroupCallStartOptions {
+  group: CallGroupTarget;
+  groupLabel: string;
+  includePreviouslyCalled: boolean;
+}
 
 interface CustomersDashboardViewProps {
   customers: SheetCustomer[];
@@ -49,7 +62,10 @@ interface CustomersDashboardViewProps {
     isRetry: boolean,
     channel: 'phone' | 'voice-demo'
   ) => void;
-  onStartBulkCalling: (eligibleCustomers: SheetCustomer[]) => void;
+  onStartBulkCalling: (
+    eligibleCustomers: SheetCustomer[],
+    options: GroupCallStartOptions
+  ) => void;
   onStopBulkCalling: () => void;
   onResetStuckStatus: (customer: SheetCustomer) => void;
 }
@@ -61,6 +77,14 @@ const STATUS_STYLE: Record<CallStatus, string> = {
   'No Answer': 'text-amber-700 font-medium',
   Busy: 'text-amber-700 font-medium',
   Failed: 'text-red-700 font-medium',
+};
+
+const GENDER_SOURCE_HINT: Record<SheetCustomer['genderSource'], string> = {
+  column: 'Detected from Gender/Title column',
+  salutation: 'Detected from name salutation',
+  name: 'Auto-detected from member name',
+  notes: 'Detected from member details',
+  unknown: 'Not auto-classified (still included in Call Everyone)',
 };
 
 export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
@@ -93,6 +117,8 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
   onResetStuckStatus,
 }) => {
   const [statusFilter, setStatusFilter] = useState<'ALL' | CallStatus>('ALL');
+  const [groupFilter, setGroupFilter] = useState<'ALL' | MemberGender>('ALL');
+  const [includePreviouslyCalled, setIncludePreviouslyCalled] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
 
   const metrics = useMemo(() => {
@@ -100,11 +126,15 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
     let completed = 0;
     let failed = 0;
     let calling = 0;
+    let totalMen = 0;
+    let totalWomen = 0;
     for (const c of customers) {
       if (c.status === 'Pending') pending += 1;
       else if (c.status === 'Completed') completed += 1;
       else if (c.status === 'Failed') failed += 1;
       else if (c.status === 'Calling') calling += 1;
+      if (c.gender === 'male') totalMen += 1;
+      else if (c.gender === 'female') totalWomen += 1;
     }
     return {
       total: customers.length,
@@ -112,24 +142,28 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
       completed,
       failed,
       calling,
+      totalMen,
+      totalWomen,
     };
   }, [customers]);
 
-  const eligiblePendingCustomers = useMemo(
-    () =>
-      customers.filter(
-        (c) =>
-          c.status === 'Pending' &&
-          c.phoneValid &&
-          !(agentConfig.respectDndColumn && c.dndBlocked)
-      ),
-    [customers, agentConfig.respectDndColumn]
-  );
+  const groupTargets = useMemo(() => {
+    const opts = {
+      respectDndColumn: agentConfig.respectDndColumn,
+      includePreviouslyCalled,
+    };
+    return {
+      everyone: selectCallableGroupCustomers(customers, 'everyone', opts),
+      men: selectCallableGroupCustomers(customers, 'men', opts),
+      women: selectCallableGroupCustomers(customers, 'women', opts),
+    };
+  }, [customers, agentConfig.respectDndColumn, includePreviouslyCalled]);
 
   const filteredCustomers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return customers.filter((c) => {
       if (statusFilter !== 'ALL' && c.status !== statusFilter) return false;
+      if (groupFilter !== 'ALL' && c.gender !== groupFilter) return false;
       if (!q) return true;
       const extraMatch = Object.values(c.extraFields).some((v) =>
         v.toLowerCase().includes(q)
@@ -145,7 +179,7 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
         extraMatch
       );
     });
-  }, [customers, statusFilter, searchQuery]);
+  }, [customers, statusFilter, groupFilter, searchQuery]);
 
   const extraHeaders = useMemo(
     () => (columnMap?.extraColumns ?? []).map((col) => col.header),
@@ -153,6 +187,17 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
   );
 
   const isSheetConnected = Boolean(connectedSheetTitle);
+  const canDialExotel = Boolean(capabilities?.exotel.configured);
+
+  const handleTriggerGroupCall = (group: CallGroupTarget) => {
+    const targets = groupTargets[group];
+    if (targets.length === 0) return;
+    onStartBulkCalling(targets, {
+      group,
+      groupLabel: getCallGroupLabel(group),
+      includePreviouslyCalled,
+    });
+  };
 
   return (
     <div className="space-y-6">
@@ -169,28 +214,16 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
           </p>
         </div>
 
-        {isSheetConnected && (
+        {isSheetConnected && bulkRunning && (
           <div className="flex items-center gap-2.5 shrink-0">
-            {bulkRunning ? (
-              <button
-                type="button"
-                onClick={onStopBulkCalling}
-                className="inline-flex items-center gap-1.5 rounded-md bg-red-700 px-4 py-2 text-xs font-medium text-white hover:bg-red-800 transition-colors whitespace-nowrap"
-              >
-                <Square className="h-3.5 w-3.5" />
-                Stop Bulk Calling
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => onStartBulkCalling(eligiblePendingCustomers)}
-                disabled={eligiblePendingCustomers.length === 0 || !capabilities?.exotel.configured}
-                className="inline-flex items-center gap-1.5 rounded-md bg-zinc-900 px-4 py-2 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-45 transition-colors whitespace-nowrap"
-              >
-                <Play className="h-3.5 w-3.5" />
-                Call Eligible ({eligiblePendingCustomers.length})
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={onStopBulkCalling}
+              className="inline-flex items-center gap-1.5 rounded-md bg-red-700 px-4 py-2 text-xs font-medium text-white hover:bg-red-800 transition-colors whitespace-nowrap"
+            >
+              <Square className="h-3.5 w-3.5" />
+              Stop Group Calling
+            </button>
           </div>
         )}
       </div>
@@ -206,7 +239,9 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
             {metrics.total}
           </div>
           <div className="mt-0.5 text-xs text-zinc-500">
-            {isSheetConnected ? 'Synced from Google Sheet' : 'No sheet connected'}
+            {isSheetConnected
+              ? `${metrics.totalMen} Men · ${metrics.totalWomen} Women`
+              : 'No sheet connected'}
           </div>
         </div>
 
@@ -221,7 +256,7 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
           <div className="mt-0.5 text-xs text-zinc-500">
             {metrics.calling > 0
               ? `${metrics.calling} calling live now`
-              : `${eligiblePendingCustomers.length} eligible to dial`}
+              : `${groupTargets.everyone.length} ready to dial`}
           </div>
         </div>
 
@@ -249,6 +284,89 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
           </div>
         </div>
       </div>
+
+      {/* One-Click Group Calling Section */}
+      <section
+        aria-label="One-click group calling"
+        className="rounded-lg border border-zinc-200 bg-white p-5 space-y-3.5"
+      >
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-2">
+            <Users className="h-4 w-4 text-zinc-500 shrink-0" />
+            <h2 className="font-display text-sm font-semibold text-zinc-900">
+              One-Click Group Calling
+            </h2>
+          </div>
+
+          <label className="inline-flex items-center gap-2 text-xs text-zinc-600 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={includePreviouslyCalled}
+              disabled={bulkRunning}
+              onChange={(e) => setIncludePreviouslyCalled(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
+            />
+            <span>Include already-called members</span>
+          </label>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          {bulkRunning ? (
+            <button
+              type="button"
+              onClick={onStopBulkCalling}
+              data-testid="btn-stop-group-calling"
+              className="inline-flex items-center gap-1.5 rounded-md bg-red-700 px-4 py-2 text-xs font-medium text-white hover:bg-red-800 transition-colors whitespace-nowrap"
+            >
+              <Square className="h-3.5 w-3.5" />
+              Stop Group Calling
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                data-testid="btn-call-everyone"
+                onClick={() => handleTriggerGroupCall('everyone')}
+                disabled={!isSheetConnected || groupTargets.everyone.length === 0 || !canDialExotel}
+                className="inline-flex items-center gap-1.5 rounded-md bg-zinc-900 px-4 py-2 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-45 transition-colors whitespace-nowrap"
+              >
+                <PhoneOutgoing className="h-3.5 w-3.5" />
+                Call Everyone ({groupTargets.everyone.length})
+              </button>
+
+              <button
+                type="button"
+                data-testid="btn-call-men"
+                onClick={() => handleTriggerGroupCall('men')}
+                disabled={!isSheetConnected || groupTargets.men.length === 0 || !canDialExotel}
+                className="inline-flex items-center gap-1.5 rounded-md border border-zinc-300 bg-white px-4 py-2 text-xs font-medium text-zinc-900 hover:bg-zinc-50 disabled:opacity-45 transition-colors whitespace-nowrap"
+              >
+                <PhoneCall className="h-3.5 w-3.5 text-zinc-600" />
+                Call All Men ({groupTargets.men.length})
+              </button>
+
+              <button
+                type="button"
+                data-testid="btn-call-women"
+                onClick={() => handleTriggerGroupCall('women')}
+                disabled={!isSheetConnected || groupTargets.women.length === 0 || !canDialExotel}
+                className="inline-flex items-center gap-1.5 rounded-md border border-zinc-300 bg-white px-4 py-2 text-xs font-medium text-zinc-900 hover:bg-zinc-50 disabled:opacity-45 transition-colors whitespace-nowrap"
+              >
+                <PhoneCall className="h-3.5 w-3.5 text-zinc-600" />
+                Call All Women / Girls ({groupTargets.women.length})
+              </button>
+            </>
+          )}
+        </div>
+
+        <p className="text-xs text-zinc-500">
+          {!isSheetConnected
+            ? 'Connect your Google Sheet below to automatically classify members and call Everyone, All Men, or All Women / Girls in one click.'
+            : !canDialExotel
+              ? 'Configure Exotel telephony credentials to enable live one-click phone calling.'
+              : 'Members are automatically identified from your Gender column, salutations (Mr./Mrs./Ms.), and names. Invalid numbers and DND-blocked rows are skipped automatically.'}
+        </p>
+      </section>
 
       {/* Google Sheet Connection & Live Sync Strip */}
       <section className="rounded-lg border border-zinc-200 bg-white p-5 space-y-4">
@@ -387,34 +505,61 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
 
       {/* Customer Data Table */}
       <section className="rounded-lg border border-zinc-200 bg-white">
-        <div className="flex flex-col gap-3 border-b border-zinc-200 px-5 py-3.5 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex flex-wrap items-center gap-1 rounded-md bg-zinc-100 p-1 w-fit">
-            {(['ALL', ...CALL_STATUSES] as const).map((status) => (
-              <button
-                key={status}
-                type="button"
-                onClick={() => setStatusFilter(status)}
-                className={`rounded px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                  statusFilter === status
-                    ? 'bg-white text-zinc-900 shadow-xs'
-                    : 'text-zinc-600 hover:text-zinc-900'
-                }`}
-              >
-                {status === 'ALL' ? `All (${customers.length})` : status}
-              </button>
-            ))}
-          </div>
+        <div className="flex flex-col gap-3 border-b border-zinc-200 px-5 py-3.5">
+          <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex flex-wrap items-center gap-1 rounded-md bg-zinc-100 p-1 w-fit">
+              {(['ALL', ...CALL_STATUSES] as const).map((status) => (
+                <button
+                  key={status}
+                  type="button"
+                  onClick={() => setStatusFilter(status)}
+                  className={`rounded px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                    statusFilter === status
+                      ? 'bg-white text-zinc-900 shadow-xs'
+                      : 'text-zinc-600 hover:text-zinc-900'
+                  }`}
+                >
+                  {status === 'ALL' ? `All (${customers.length})` : status}
+                </button>
+              ))}
+            </div>
 
-          <div className="relative w-full lg:w-72">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              aria-label="Search customers"
-              placeholder="Search name, phone, company, location..."
-              className="w-full rounded-md border border-zinc-300 bg-white pl-8 pr-3 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-900 focus:outline-none"
-            />
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+              <div className="flex items-center gap-1 rounded-md bg-zinc-100 p-1 w-fit">
+                {(
+                  [
+                    { id: 'ALL', label: 'All Groups' },
+                    { id: 'male', label: `Men (${metrics.totalMen})` },
+                    { id: 'female', label: `Women (${metrics.totalWomen})` },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setGroupFilter(item.id)}
+                    className={`rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                      groupFilter === item.id
+                        ? 'bg-white text-zinc-900 shadow-xs'
+                        : 'text-zinc-600 hover:text-zinc-900'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="relative w-full sm:w-64">
+                <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  aria-label="Search customers"
+                  placeholder="Search name, phone, company..."
+                  className="w-full rounded-md border border-zinc-300 bg-white pl-8 pr-3 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-900 focus:outline-none"
+                />
+              </div>
+            </div>
           </div>
         </div>
 
@@ -424,6 +569,7 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
               <tr className="border-b border-zinc-200 bg-zinc-50 text-xs font-medium text-zinc-500">
                 <th className="py-2.5 pl-5 pr-3 whitespace-nowrap">Row</th>
                 <th className="py-2.5 px-3 whitespace-nowrap">Customer Name</th>
+                <th className="py-2.5 px-3 whitespace-nowrap">Group</th>
                 <th className="py-2.5 px-3 whitespace-nowrap">Phone Number</th>
                 <th className="py-2.5 px-3 whitespace-nowrap">Email</th>
                 <th className="py-2.5 px-3 whitespace-nowrap">Company Name</th>
@@ -441,7 +587,7 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
               {!isSheetConnected ? (
                 <tr>
                   <td
-                    colSpan={8 + extraHeaders.length}
+                    colSpan={9 + extraHeaders.length}
                     className="px-6 py-14 text-center"
                   >
                     <div className="mx-auto max-w-md space-y-2">
@@ -457,7 +603,7 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
               ) : filteredCustomers.length === 0 ? (
                 <tr>
                   <td
-                    colSpan={8 + extraHeaders.length}
+                    colSpan={9 + extraHeaders.length}
                     className="px-6 py-12 text-center text-sm text-zinc-500"
                   >
                     {customers.length === 0
@@ -472,15 +618,24 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
                     customer.status !== 'Pending' && customer.status !== 'Calling';
                   const isDndBlocked = agentConfig.respectDndColumn && customer.dndBlocked;
                   const canPhoneDial =
+                    !bulkRunning &&
                     customer.phoneValid &&
                     !isDndBlocked &&
                     !isCalling &&
-                    Boolean(capabilities?.exotel.configured);
+                    canDialExotel;
                   const canVoiceDemo =
+                    !bulkRunning &&
                     customer.phoneValid &&
                     !isDndBlocked &&
                     !isCalling &&
                     Boolean(capabilities?.geminiConfigured);
+
+                  const groupDisplay =
+                    customer.gender === 'male'
+                      ? 'Men'
+                      : customer.gender === 'female'
+                        ? 'Women'
+                        : '—';
 
                   return (
                     <tr
@@ -494,6 +649,12 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
                       </td>
                       <td className="py-3 px-3 font-medium text-zinc-900 whitespace-nowrap">
                         {customer.name || '—'}
+                      </td>
+                      <td
+                        className="py-3 px-3 text-xs text-zinc-600 whitespace-nowrap"
+                        title={GENDER_SOURCE_HINT[customer.genderSource]}
+                      >
+                        {groupDisplay}
                       </td>
                       <td className="py-3 px-3 font-mono text-xs text-zinc-800 tabular-nums whitespace-nowrap">
                         {customer.phoneValid ? customer.normalizedPhone : customer.phone || '—'}

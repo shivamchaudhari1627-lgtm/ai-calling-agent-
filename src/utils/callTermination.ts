@@ -79,17 +79,26 @@ export function mergeTranscriptionChunk(existing: string, incoming: string): str
   return `${existing}${incoming}`.replace(/[ \t]{2,}/g, ' ');
 }
 
+// Direct customer commands telling the agent to hang up / cut / disconnect the call immediately
+const CUSTOMER_EXPLICIT_HANGUP_PATTERNS: RegExp[] = [
+  /\b(hang\s*up(?:\s+(?:the\s+)?(?:call|phone))?|please\s+hang\s*up|you\s+can\s+hang\s*up)\b/i,
+  /\b(end\s+(?:the\s+)?call|end\s+it|disconnect(?:\s+(?:the\s+)?(?:call|phone|now))?|drop\s+(?:the\s+)?call|terminate\s+(?:the\s+)?call|close\s+(?:the\s+)?call)\b/i,
+  /\b(cut\s+(?:the\s+)?(?:call|phone)|put\s+(?:the\s+)?phone\s+down)\b/i,
+  /\b(call\s+(?:kat|kaat|cut|band|end|disconnect|rakh)\s*(?:kar|karo|do|dijiye|de)?|phone\s+(?:rakh|rakho|rakhta|rakhti|kaat|kat|cut|band)\s*(?:kar|karo|do|dijiye|de)?)\b/i,
+  /\b((?:kaat|kat|rakh)\s*(?:do|dijiye|de)|rakho|(?:cut|band|disconnect|end|hang\s*up)\s+kar\s*(?:do|dijiye|de|o)?|(?:cut|band)\s+karo)\b/i,
+  /(कॉल\s*(?:काट|कट|बंद|रख|खत्म|समाप्त|एंड|डिस्कनेक्ट)|फोन\s*(?:काट|कट|बंद|रख)|(?:काट|रख)\s*(?:दो|दीजिए|दे)|रखो|रखता\s*हूँ|रखती\s*हूँ|(?:कट|बंद|डिस्कनेक्ट|एंड)\s*कर\s*(?:दो|दीजिए|दे|ो)|(?:कट|बंद)\s*करो|हैंग\s*अप)/u,
+];
+
 // Customer intent patterns indicating genuine farewell, busy/not-interested opt-out, or completion
 const CUSTOMER_STRONG_FAREWELL_PATTERNS: RegExp[] = [
+  ...CUSTOMER_EXPLICIT_HANGUP_PATTERNS,
   /\b(bye|bye\s*bye|goodbye|good\s*bye|see\s+you|take\s+care|have\s+a\s+(?:good|great|nice)\s+(?:day|evening|night))\b/i,
   /\b(good\s*night|alvida|khuda\s*hafiz|allah\s*hafiz)\b/i,
-  /\b(end\s+(?:the\s+)?call|disconnect(?:\s+the\s+call)?|hang\s*up|cut\s+(?:the\s+)?(?:call|phone))\b/i,
-  /\b(call\s+(?:kat|kaat|cut|band|end|disconnect)\s*(?:kar|do|karo)?|phone\s+(?:rakh|rakhta|rakhti|kaat|kat))\b/i,
   /\b(rakhta\s+h[uo]o?n|rakhti\s+h[uo]o?n|chalo\s+(?:bye|theek\s+hai)|chaliye\s+(?:bye|theek\s+hai)|theek\s+hai\s+bye|ok\s+bye|okay\s+bye|accha\s+bye|achha\s+bye|thanks?\s+bye|thank\s+you\s+bye)\b/i,
   /\b(not\s+interested|don'?t\s+call|do\s+not\s+call|remove\s+my\s+number|wrong\s+number|nahi\s+chahiye|nahin\s+chahiye)\b/i,
   /\b(i'?m\s+busy|busy\s+right\s+now|call\s+(?:me\s+)?later|abhi\s+busy|baad\s+mein\s+(?:call|baat)|time\s+nahi|abhi\s+time\s+nahi)\b/i,
   /\b(that'?s\s+all|nothing\s+else|no\s+more\s+questions|bas\s+itna\s+hi|aur\s+kuch\s+nahi|bas\s+ho\s+gaya|all\s+done|we'?re\s+done)\b/i,
-  /(अलविदा|बाय|गुड\s*बाय|फोन\s*रख|रखता\s*हूँ|रखती\s*हूँ|कॉल\s*(?:काट|बंद|खत्म|समाप्त)|अभी\s*व्यस्त|बाद\s*में\s*(?:कॉल|बात)|दिलचस्पी\s*नहीं|नहीं\s*चाहिए|इतना\s*ही\s*था|और\s*कुछ\s*नहीं|हो\s*गया)/u,
+  /(अलविदा|बाय|गुड\s*बाय|अभी\s*व्यस्त|बाद\s*में\s*(?:कॉल|बात)|दिलचस्पी\s*नहीं|नहीं\s*चाहिए|इतना\s*ही\s*था|और\s*कुछ\s*नहीं|हो\s*गया)/u,
 ];
 
 // Mild customer completion acknowledgments (trigger end when paired with a clear agent closing)
@@ -102,9 +111,9 @@ const CUSTOMER_COMPLETION_ACK_PATTERNS: RegExp[] = [
 // Strong decisive agent farewells (clearly terminate the call after >=1 customer turn even if PSTN ASR clipped customer's last word)
 const AGENT_DECISIVE_FAREWELL_PATTERNS: RegExp[] = [
   /\b(goodbye|good\s*bye|bye\s*bye|bye[!.,]?|have\s+a\s+(?:wonderful|great|good|nice|lovely|pleasant)\s+(?:day|evening|night|time|ahead|one)|take\s+care)\b/i,
-  /\b(ending\s+the\s+call|disconnecting\s+now|talk\s+to\s+you\s+later|speak\s+with\s+you\s+later|will\s+call\s+you\s+later)\b/i,
+  /\b(ending\s+the\s+call|disconnecting\s+now|hanging\s+up\s+now|talk\s+to\s+you\s+later|speak\s+with\s+you\s+later|will\s+call\s+you\s+later)\b/i,
   /\b(aapka\s+din\s+shubh\s+ho|din\s+shubh\s+ho|phir\s+baat\s+hogi|baad\s+mein\s+baat\s+karte|alvida|apna\s+khayal\s+rakhiye|khayal\s+rakhna)\b/i,
-  /(आपका\s*दिन\s*शुभ\s*हो|दिन\s*शुभ\s*हो|शुभ\s*दिन|कॉल\s*समाप्त|अलविदा|बाय|फिर\s*बात\s*होगी|फिर\s*मिलेंगे|अपना\s*ख्याल\s*रखिए|ध्यान\s*रखिए)/u,
+  /(आपका\s*दिन\s*शुभ\s*हो|दिन\s*शुभ\s*हो|शुभ\s*दिन|कॉल\s*(?:समाप्त|बंद|काट)|अलविदा|बाय|फिर\s*बात\s*होगी|फिर\s*मिलेंगे|अपना\s*ख्याल\s*रखिए|ध्यान\s*रखिए)/u,
 ];
 
 // Broader polite agent closings (when paired with customer farewell or completion acknowledgment)
@@ -127,6 +136,12 @@ export function isAgentStillAsking(text: string): boolean {
   const clean = (text || '').trim();
   if (!clean) return false;
   return AGENT_STILL_ASKING_PATTERNS.some((re) => re.test(clean));
+}
+
+export function isCustomerExplicitHangupRequest(text: string): boolean {
+  const clean = (text || '').trim();
+  if (!clean) return false;
+  return CUSTOMER_EXPLICIT_HANGUP_PATTERNS.some((re) => re.test(clean));
 }
 
 export function isCustomerFarewellOrCompletion(text: string): 'strong' | 'ack' | 'none' {
@@ -156,18 +171,30 @@ export function isAgentDecisiveFarewell(text: string): boolean {
 /**
  * Fallback multilingual transcript detector: confirms when the conversation has
  * genuinely progressed (at least 1 customer turn) AND the AI just finished delivering
- * a polite closing response without asking any further questions.
+ * a polite closing response, OR when the customer explicitly instructed the agent to hang up.
  */
 export function detectConversationEndFromTranscript(params: {
   latestCustomerText: string;
   latestAgentText: string;
   totalCustomerTurns: number;
+  customerExplicitHangupRequested?: boolean;
+  agentAudioSent?: boolean;
 }): { shouldEnd: boolean; reason: string | null } {
+  const agentText = (params.latestAgentText || '').trim();
+  const explicitHangup =
+    Boolean(params.customerExplicitHangupRequested) ||
+    isCustomerExplicitHangupRequest(params.latestCustomerText);
+
+  // 0. Receiver explicitly commanded the agent to hang up / cut the call / disconnect:
+  // Always honor immediately after the agent finishes its brief closing turn (even if outputTranscription was missing or ended with '?').
+  if (explicitHangup && (params.agentAudioSent || agentText.length > 0)) {
+    return { shouldEnd: true, reason: 'customer_requested_hangup' };
+  }
+
   if (params.totalCustomerTurns < 1) {
     return { shouldEnd: false, reason: null };
   }
 
-  const agentText = (params.latestAgentText || '').trim();
   if (!agentText || isAgentStillAsking(agentText)) {
     return { shouldEnd: false, reason: null };
   }
@@ -207,9 +234,10 @@ export function buildCallTerminationInstruction(language: ConversationLanguage):
   return (
     `Call disconnection rules (strict): ` +
     `1) Never end the call during your opening greeting or while the customer still has questions. ` +
-    `2) As soon as the customer says goodbye, confirms everything is done, says they are busy/not interested, or asks to end the call, ` +
-    `speak ONE short, polite closing message in ${language} (for example: ${sampleClosing}) without asking any further questions, ` +
-    `and immediately call the \`end_call\` tool so the call disconnects automatically once your closing audio finishes playing.`
+    `2) The moment the customer tells you to hang up, cut the call, disconnect, or end the call (e.g., "hang up", "end the call", "call kaat do", "phone rakh do", "band karo", "bye"), ` +
+    `OR confirms the conversation is complete, OR says they are busy/not interested: ` +
+    `immediately speak ONE short polite closing sentence in ${language} (for example: ${sampleClosing}) with NO follow-up questions, ` +
+    `and immediately invoke the \`end_call\` tool so the phone line disconnects automatically right after your closing audio finishes playing.`
   );
 }
 

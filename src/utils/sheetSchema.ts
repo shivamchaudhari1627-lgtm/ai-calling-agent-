@@ -4,6 +4,7 @@ import type {
   SheetColumnMap,
   SheetCustomer,
 } from '../types/calling';
+import { detectMemberGender } from './memberGrouping.ts';
 
 export const CALL_STATUSES: readonly CallStatus[] = [
   'Pending',
@@ -179,6 +180,11 @@ export function detectSheetColumns(rawHeaders: string[]): SheetColumnMap {
     [/^location$/, /^city$/, /^address$/, /^region$/, /^state$/, /location|city|area|place/],
     used
   );
+  const genderIndex = matchHeader(
+    headers,
+    [/^gender$/, /^sex$/, /^male\s*\/\s*female$/, /^m\s*\/\s*f$/, /^salutation$/, /^title$/],
+    used
+  );
   const statusIndex = matchHeader(
     headers,
     [/^call\s*status$/, /^status$/, /call.*status|dial.*status/],
@@ -223,6 +229,7 @@ export function detectSheetColumns(rawHeaders: string[]): SheetColumnMap {
     emailIndex,
     companyIndex,
     locationIndex,
+    genderIndex,
     statusIndex,
     dndIndex,
     consentIndex,
@@ -295,6 +302,12 @@ export function parseSheetValuesToCustomers(values: string[][]): {
       extraFields[extra.header] = row[extra.index] ?? '';
     }
 
+    const genderInfo = detectMemberGender({
+      name,
+      genderColumnValue: getCell(columnMap.genderIndex),
+      extraFields,
+    });
+
     const rowNumber = i + 1;
     customers.push({
       id: `row_${rowNumber}`,
@@ -306,6 +319,8 @@ export function parseSheetValuesToCustomers(values: string[][]): {
       email,
       company,
       location,
+      gender: genderInfo.gender,
+      genderSource: genderInfo.source,
       status,
       dndBlocked: dndCheck.blocked,
       dndReason: dndCheck.reason,

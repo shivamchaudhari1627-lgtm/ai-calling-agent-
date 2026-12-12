@@ -32,9 +32,14 @@ import {
   triggerVerifiedVoiceDemoCall,
   updateSheetCallStatus,
 } from './services/googleSheetsClient';
+import {
+  INITIAL_AUTH_SESSION_STATE,
+  type AuthSessionState,
+} from './utils/authSession';
 import { GoogleSignInButton } from './components/GoogleSignInButton';
 import {
   CallAuthModal,
+  type BulkDispatchMode,
   type CallDeliveryChannel,
   type OutboundAuthRequest,
 } from './components/CallAuthModal';
@@ -42,7 +47,10 @@ import {
   LiveVoiceDemoModal,
   type ActiveVoiceDemoSession,
 } from './components/LiveVoiceDemoModal';
-import { CustomersDashboardView } from './components/CustomersDashboardView';
+import {
+  CustomersDashboardView,
+  type GroupCallStartOptions,
+} from './components/CustomersDashboardView';
 import { CallHistoryView } from './components/CallHistoryView';
 import { VoiceSettingsView } from './components/VoiceSettingsView';
 import { SheetSettingsView } from './components/SheetSettingsView';
@@ -123,8 +131,10 @@ export default function App() {
   const [isSyncing, setIsSyncing] = useState(false);
   const [sheetError, setSheetError] = useState<string | null>(null);
 
-  // Google Auth state
-  const [googleUserEmail, setGoogleUserEmail] = useState<string | null>(null);
+  // Google Auth state (persisted across reloads until manual sign-out)
+  const [authSession, setAuthSession] = useState<AuthSessionState>(INITIAL_AUTH_SESSION_STATE);
+  const googleUserEmail = authSession.email;
+  const hasSheetsAccessToken = authSession.hasSheetsToken;
   const [isGoogleSigningIn, setIsGoogleSigningIn] = useState(false);
 
   // Server capabilities & call state
@@ -134,15 +144,14 @@ export default function App() {
   const [callError, setCallError] = useState<string | null>(null);
   const [activeCallBanner, setActiveCallBanner] = useState<string | null>(null);
 
-  // Bulk calling runner
-  const [bulkQueue, setBulkQueue] = useState<SheetCustomer[]>([]);
+  // Group / bulk calling runner state
   const [bulkRunning, setBulkRunning] = useState(false);
   const [cooldownRemaining, setCooldownRemaining] = useState(0);
   const [pendingAuthRequest, setPendingAuthRequest] = useState<OutboundAuthRequest | null>(null);
   const [activeVoiceDemo, setActiveVoiceDemo] = useState<ActiveVoiceDemoSession | null>(null);
 
   const bulkAbortRef = useRef(false);
-  const isDialingRef = useRef(false);
+  const bulkSessionIdRef = useRef(0);
 
   // Persist non-sensitive UI preferences (never customer records or tokens)
   useEffect(() => {
@@ -160,7 +169,7 @@ export default function App() {
 
   // Load backend health & authenticated user call history
   const fetchCallHistory = useCallback(async () => {
-    if (!getCachedSheetsAccessToken()) {
+    if (!googleUserEmail) {
       setCallHistory([]);
       return;
     }
@@ -173,7 +182,7 @@ export default function App() {
     } finally {
       setIsRefreshingHistory(false);
     }
-  }, []);
+  }, [googleUserEmail]);
 
   const refreshCapabilities = useCallback(async () => {
     try {
@@ -191,23 +200,18 @@ export default function App() {
 
   useEffect(() => {
     void refreshCapabilities();
-    if (googleUserEmail && getCachedSheetsAccessToken()) {
+    if (googleUserEmail) {
       void fetchCallHistory();
     } else {
       setCallHistory([]);
     }
-  }, [googleUserEmail, refreshCapabilities, fetchCallHistory]);
+  }, [googleUserEmail, hasSheetsAccessToken, refreshCapabilities, fetchCallHistory]);
 
-  // Google Sheets OAuth listener
+  // Persistent Google Account OAuth listener (stays signed in until manual logout)
   useEffect(() => {
-    const unsubscribe = initGoogleSheetsAuth(
-      (user) => {
-        setGoogleUserEmail(user.email ?? 'Signed in');
-      },
-      () => {
-        setGoogleUserEmail(null);
-      }
-    );
+    const unsubscribe = initGoogleSheetsAuth((session) => {
+      setAuthSession(session);
+    });
     return () => unsubscribe();
   }, []);
 
@@ -217,10 +221,14 @@ export default function App() {
 
   const handleSyncSheet = useCallback(
     async (overrideTab?: string, silent: boolean = false) => {
-      if (!getCachedSheetsAccessToken()) {
+      if (!googleUserEmail) {
         if (!silent) {
           setSheetError('Sign in with Google first to sync your Google Sheet.');
         }
+        return;
+      }
+
+      if (silent && !getCachedSheetsAccessToken()) {
         return;
       }
 
@@ -242,7 +250,8 @@ export default function App() {
       try {
         const result = await syncConnectedSheet(
           id,
-          overrideTab !== undefined ? overrideTab : connectedTab || undefined
+          overrideTab !== undefined ? overrideTab : connectedTab || undefined,
+          { interactiveAuthFallback: !silent }
         );
         setConnectedSpreadsheetId(result.spreadsheetId);
         setConnectedSheetTitle(result.spreadsheetTitle);
@@ -271,15 +280,16 @@ export default function App() {
         if (!silent) setIsSyncing(false);
       }
     },
-    [spreadsheetUrlInput, connectedTab]
+    [googleUserEmail, spreadsheetUrlInput, connectedTab]
   );
 
-  // Automatic periodic sync while a sheet is connected
+  // Automatic periodic sync while a sheet is connected (paused during active bulk batches)
   useEffect(() => {
     if (
       !connectedSpreadsheetId ||
       !googleUserEmail ||
-      !getCachedSheetsAccessToken() ||
+      !hasSheetsAccessToken ||
+      bulkRunning ||
       agentConfig.autoSyncIntervalSeconds <= 0
     ) {
       return;
@@ -294,29 +304,37 @@ export default function App() {
   }, [
     connectedSpreadsheetId,
     googleUserEmail,
+    hasSheetsAccessToken,
+    bulkRunning,
     agentConfig.autoSyncIntervalSeconds,
     handleSyncSheet,
   ]);
 
-  // Auto-load worksheet tabs & records when a signed-in user pastes a new valid Google Sheets URL
+  // Auto-load saved worksheet tabs & records automatically once in-memory Sheets token is ready
   useEffect(() => {
-    if (!googleUserEmail || !getCachedSheetsAccessToken()) return;
+    if (!googleUserEmail || !hasSheetsAccessToken) return;
     const extracted = extractSpreadsheetId(spreadsheetUrlInput);
     if (!extracted || extracted === connectedSpreadsheetId) return;
 
     const timer = window.setTimeout(() => {
-      void handleSyncSheet('', false);
-    }, 450);
+      void handleSyncSheet(connectedTab || '', false);
+    }, 350);
 
     return () => window.clearTimeout(timer);
-  }, [spreadsheetUrlInput, googleUserEmail, connectedSpreadsheetId, handleSyncSheet]);
+  }, [
+    spreadsheetUrlInput,
+    connectedTab,
+    googleUserEmail,
+    hasSheetsAccessToken,
+    connectedSpreadsheetId,
+    handleSyncSheet,
+  ]);
 
   const handleGoogleSignIn = async () => {
     setIsGoogleSigningIn(true);
     setSheetError(null);
     try {
-      const result = await signInWithGoogleSheets();
-      setGoogleUserEmail(result.user.email ?? 'Google Account');
+      await signInWithGoogleSheets({ forceAccountSelection: !googleUserEmail });
       if (extractSpreadsheetId(spreadsheetUrlInput)) {
         window.setTimeout(() => {
           void handleSyncSheet();
@@ -333,8 +351,10 @@ export default function App() {
 
   const handleDisconnectSheet = useCallback(() => {
     bulkAbortRef.current = true;
+    bulkSessionIdRef.current += 1;
     setBulkRunning(false);
-    setBulkQueue([]);
+    setCooldownRemaining(0);
+    setActiveCallBanner(null);
     setConnectedSpreadsheetId(null);
     setConnectedSheetTitle(null);
     setAvailableTabs([]);
@@ -348,23 +368,37 @@ export default function App() {
 
   const handleGoogleSignOut = async () => {
     await signOutGoogleSheets();
-    setGoogleUserEmail(null);
     setCallHistory([]);
     handleDisconnectSheet();
   };
 
   // Executes a single verified outbound call -> polls live status -> writes result back to Google Sheet -> refreshes dashboard
   const executeSingleVerifiedCall = useCallback(
-    async (customer: SheetCustomer, allowRetry: boolean): Promise<boolean> => {
+    async (
+      customer: SheetCustomer,
+      allowRetry: boolean,
+      options?: {
+        suppressBanner?: boolean;
+        suppressAutoSync?: boolean;
+        suppressErrorBanner?: boolean;
+      }
+    ): Promise<{ ok: boolean; status?: SheetCustomer['status']; error?: string }> => {
+      const suppressBanner = Boolean(options?.suppressBanner);
+      const suppressAutoSync = Boolean(options?.suppressAutoSync);
+      const suppressErrorBanner = Boolean(options?.suppressErrorBanner);
+
       if (!connectedSpreadsheetId || !connectedTab) {
-        setCallError('Connect a Google Sheet before initiating calls.');
-        return false;
+        const msg = 'Connect a Google Sheet before initiating calls.';
+        if (!suppressErrorBanner) setCallError(msg);
+        return { ok: false, error: msg };
       }
 
-      setCallError(null);
-      setActiveCallBanner(
-        `Verifying Row #${customer.rowNumber} (${customer.name || customer.normalizedPhone}) against live Google Sheet...`
-      );
+      if (!suppressErrorBanner) setCallError(null);
+      if (!suppressBanner) {
+        setActiveCallBanner(
+          `Verifying Row #${customer.rowNumber} (${customer.name || customer.normalizedPhone}) against live Google Sheet...`
+        );
+      }
 
       try {
         const dialRes = await triggerVerifiedOutboundCall({
@@ -388,9 +422,11 @@ export default function App() {
           dialRes.historyEntry,
           ...prev.filter((h) => h.callSid !== callSid),
         ]);
-        setActiveCallBanner(
-          `Calling ${customer.name || customer.normalizedPhone} via Exotel (${agentConfig.language})...`
-        );
+        if (!suppressBanner) {
+          setActiveCallBanner(
+            `Calling ${customer.name || customer.normalizedPhone} via Exotel (${agentConfig.language})...`
+          );
+        }
 
         // Poll server until Exotel reports terminal outcome
         const startedPollAt = Date.now();
@@ -410,17 +446,28 @@ export default function App() {
           if (pollData.terminal) {
             break;
           }
-          setActiveCallBanner(
-            `Live call: ${customer.name || customer.normalizedPhone} · ${finalEntry.status}${
-              pollData.streamConnected ? ' · AI Voice active' : ''
-            }`
-          );
+          if (!suppressBanner) {
+            setActiveCallBanner(
+              `Live call: ${customer.name || customer.normalizedPhone} · ${finalEntry.status}${
+                pollData.streamConnected ? ' · AI Voice active' : ''
+              }`
+            );
+          }
         }
 
-        // Write final status, summary, duration, and timestamp back to Google Sheet
-        setActiveCallBanner(
-          `Updating Google Sheet Row #${customer.rowNumber} to "${finalEntry.status}"...`
+        // Reflect terminal status in UI immediately even before final sheet sync
+        setCustomers((prev) =>
+          prev.map((c) =>
+            c.rowNumber === customer.rowNumber ? { ...c, status: finalEntry.status } : c
+          )
         );
+
+        // Write final status, summary, duration, and timestamp back to Google Sheet
+        if (!suppressBanner) {
+          setActiveCallBanner(
+            `Updating Google Sheet Row #${customer.rowNumber} to "${finalEntry.status}"...`
+          );
+        }
         try {
           await updateSheetCallStatus({
             spreadsheetId: connectedSpreadsheetId,
@@ -436,17 +483,17 @@ export default function App() {
             prev.map((h) => (h.callSid === callSid ? { ...h, sheetSynced: true } : h))
           );
         } catch (writeErr) {
-          setCallError(
-            `Call finished (${finalEntry.status}), but updating Google Sheet failed: ${
-              writeErr instanceof Error ? writeErr.message : 'Unknown error'
-            }`
-          );
+          const msg = `Call finished (${finalEntry.status}), but updating Google Sheet failed: ${
+            writeErr instanceof Error ? writeErr.message : 'Unknown error'
+          }`;
+          if (!suppressErrorBanner) setCallError(msg);
         }
 
-        // Refresh dashboard strictly from Google Sheet
-        await handleSyncSheet(undefined, true);
-        setActiveCallBanner(null);
-        return true;
+        if (!suppressAutoSync) {
+          await handleSyncSheet(undefined, true);
+        }
+        if (!suppressBanner) setActiveCallBanner(null);
+        return { ok: true, status: finalEntry.status };
       } catch (err) {
         const typedErr = err as Error & { historyEntry?: CallHistoryEntry };
         if (typedErr.historyEntry) {
@@ -455,10 +502,13 @@ export default function App() {
             ...prev.filter((h) => h.callSid !== typedErr.historyEntry!.callSid),
           ]);
         }
-        setCallError(typedErr.message || 'Outbound call failed.');
-        setActiveCallBanner(null);
-        await handleSyncSheet(undefined, true);
-        return false;
+        const msg = typedErr.message || 'Outbound call failed.';
+        if (!suppressErrorBanner) setCallError(msg);
+        if (!suppressBanner) setActiveCallBanner(null);
+        if (!suppressAutoSync) {
+          await handleSyncSheet(undefined, true);
+        }
+        return { ok: false, error: msg };
       }
     },
     [
@@ -472,46 +522,146 @@ export default function App() {
     ]
   );
 
-  // Sequential bulk calling runner with mandatory inter-call gap
-  useEffect(() => {
-    if (!bulkRunning || bulkQueue.length === 0 || isDialingRef.current) {
-      return;
-    }
+  // Imperative group calling runner supporting Simultaneous (At Once) and Sequential (With Gap) modes
+  const runGroupCallingBatch = useCallback(
+    async (
+      targetCustomers: SheetCustomer[],
+      options: {
+        groupLabel: string;
+        dispatchMode: BulkDispatchMode;
+        includePreviouslyCalled: boolean;
+      }
+    ) => {
+      if (targetCustomers.length === 0) return;
 
-    let cancelled = false;
-    isDialingRef.current = true;
+      const sessionId = bulkSessionIdRef.current + 1;
+      bulkSessionIdRef.current = sessionId;
+      bulkAbortRef.current = false;
+      setBulkRunning(true);
+      setCallError(null);
+      setCooldownRemaining(0);
 
-    const runQueue = async () => {
-      for (let i = 0; i < bulkQueue.length; i += 1) {
-        if (cancelled || bulkAbortRef.current) break;
-        const customer = bulkQueue[i];
-        await executeSingleVerifiedCall(customer, false);
+      const isActive = () => !bulkAbortRef.current && bulkSessionIdRef.current === sessionId;
+      const total = targetCustomers.length;
+      const batchErrors: string[] = [];
 
-        if (cancelled || bulkAbortRef.current) break;
+      try {
+        if (options.dispatchMode === 'simultaneous') {
+          const MAX_CONCURRENT = Math.min(5, total);
+          let nextIndex = 0;
+          let inProgress = 0;
+          let completed = 0;
+          let failed = 0;
 
-        if (i < bulkQueue.length - 1 && agentConfig.gapSeconds > 0) {
-          for (let sec = agentConfig.gapSeconds; sec > 0; sec -= 1) {
-            if (cancelled || bulkAbortRef.current) break;
-            setCooldownRemaining(sec);
-            await new Promise((resolve) => window.setTimeout(resolve, 1000));
+          const updateBatchBanner = () => {
+            if (!isActive()) return;
+            const remaining = Math.max(0, total - completed - failed - inProgress);
+            setActiveCallBanner(
+              `Calling ${options.groupLabel} (At Once): ${inProgress} live · ${completed} done${
+                failed > 0 ? ` · ${failed} failed` : ''
+              }${remaining > 0 ? ` · ${remaining} queued` : ''}`
+            );
+          };
+
+          updateBatchBanner();
+
+          const worker = async (workerIdx: number) => {
+            // Stagger simultaneous launches slightly so Exotel & Sheets API rate limits stay smooth
+            if (workerIdx > 0) {
+              await new Promise((resolve) => window.setTimeout(resolve, workerIdx * 350));
+            }
+            while (isActive()) {
+              const currentIdx = nextIndex;
+              if (currentIdx >= total) break;
+              nextIndex += 1;
+
+              const customer = targetCustomers[currentIdx];
+              const allowRetry = options.includePreviouslyCalled || customer.status !== 'Pending';
+              inProgress += 1;
+              updateBatchBanner();
+
+              const result = await executeSingleVerifiedCall(customer, allowRetry, {
+                suppressBanner: true,
+                suppressAutoSync: true,
+                suppressErrorBanner: true,
+              });
+
+              inProgress = Math.max(0, inProgress - 1);
+              if (result.ok) {
+                completed += 1;
+              } else {
+                failed += 1;
+                batchErrors.push(
+                  `Row #${customer.rowNumber} (${customer.name || customer.normalizedPhone}): ${
+                    result.error || 'Failed'
+                  }`
+                );
+              }
+              updateBatchBanner();
+            }
+          };
+
+          await Promise.all(
+            Array.from({ length: MAX_CONCURRENT }, (_, idx) => worker(idx))
+          );
+        } else {
+          for (let i = 0; i < total; i += 1) {
+            if (!isActive()) break;
+            const customer = targetCustomers[i];
+            const allowRetry = options.includePreviouslyCalled || customer.status !== 'Pending';
+            setActiveCallBanner(
+              `Calling ${options.groupLabel} (${i + 1} of ${total}): ${
+                customer.name || customer.normalizedPhone
+              }...`
+            );
+
+            const result = await executeSingleVerifiedCall(customer, allowRetry, {
+              suppressBanner: true,
+              suppressAutoSync: true,
+              suppressErrorBanner: true,
+            });
+
+            if (!result.ok) {
+              batchErrors.push(
+                `Row #${customer.rowNumber} (${customer.name || customer.normalizedPhone}): ${
+                  result.error || 'Failed'
+                }`
+              );
+            }
+
+            if (!isActive()) break;
+
+            if (i < total - 1 && agentConfig.gapSeconds > 0) {
+              setActiveCallBanner(
+                `Calling ${options.groupLabel}: ${i + 1} of ${total} finished · Waiting ${agentConfig.gapSeconds}s before next call...`
+              );
+              for (let sec = agentConfig.gapSeconds; sec > 0; sec -= 1) {
+                if (!isActive()) break;
+                setCooldownRemaining(sec);
+                await new Promise((resolve) => window.setTimeout(resolve, 1000));
+              }
+              setCooldownRemaining(0);
+            }
           }
+        }
+      } finally {
+        if (bulkSessionIdRef.current === sessionId) {
+          setBulkRunning(false);
           setCooldownRemaining(0);
+          setActiveCallBanner(null);
+          if (batchErrors.length > 0) {
+            const preview = batchErrors.slice(0, 3).join(' | ');
+            const extra = batchErrors.length > 3 ? ` (+${batchErrors.length - 3} more)` : '';
+            setCallError(
+              `${batchErrors.length} of ${total} calls in "${options.groupLabel}" failed: ${preview}${extra}`
+            );
+          }
+          await handleSyncSheet(undefined, true);
         }
       }
-
-      isDialingRef.current = false;
-      setBulkRunning(false);
-      setBulkQueue([]);
-      setCooldownRemaining(0);
-      setActiveCallBanner(null);
-    };
-
-    void runQueue();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [bulkRunning, bulkQueue, agentConfig.gapSeconds, executeSingleVerifiedCall]);
+    },
+    [agentConfig.gapSeconds, executeSingleVerifiedCall, handleSyncSheet]
+  );
 
   const startVerifiedVoiceDemo = useCallback(
     async (customer: SheetCustomer, allowRetry: boolean) => {
@@ -616,12 +766,15 @@ export default function App() {
         prev.map((c) => (c.rowNumber === customer.rowNumber ? { ...c, status: 'Pending' } : c))
       );
       try {
-        await updateSheetCallStatus({
-          spreadsheetId: connectedSpreadsheetId,
-          sheetTab: connectedTab,
-          rowNumber: customer.rowNumber,
-          status: 'Pending',
-        });
+        await updateSheetCallStatus(
+          {
+            spreadsheetId: connectedSpreadsheetId,
+            sheetTab: connectedTab,
+            rowNumber: customer.rowNumber,
+            status: 'Pending',
+          },
+          { interactiveAuthFallback: true }
+        );
         setActiveCallBanner(null);
         await handleSyncSheet(undefined, true);
       } catch (err) {
@@ -663,11 +816,17 @@ export default function App() {
     });
   };
 
-  const handleRequestBulkCalling = (eligibleCustomers: SheetCustomer[]) => {
+  const handleRequestBulkCalling = (
+    eligibleCustomers: SheetCustomer[],
+    options: GroupCallStartOptions
+  ) => {
     if (!connectedSheetTitle || !connectedTab || eligibleCustomers.length === 0) return;
     setPendingAuthRequest({
       mode: 'bulk',
       defaultChannel: 'phone',
+      defaultBulkMode: 'simultaneous',
+      groupLabel: options.groupLabel,
+      includePreviouslyCalled: options.includePreviouslyCalled,
       exotelConfigured: Boolean(capabilities?.exotel.configured),
       geminiConfigured: Boolean(capabilities?.geminiConfigured),
       customers: eligibleCustomers,
@@ -675,18 +834,20 @@ export default function App() {
       sheetTab: connectedTab,
       language: agentConfig.language,
       voiceName: agentConfig.voiceName,
-      onConfirm: async () => {
-        bulkAbortRef.current = false;
-        setBulkQueue(eligibleCustomers);
-        setBulkRunning(true);
+      onConfirm: async (_channel, selectedBulkMode) => {
+        void runGroupCallingBatch(eligibleCustomers, {
+          groupLabel: options.groupLabel,
+          dispatchMode: selectedBulkMode ?? 'simultaneous',
+          includePreviouslyCalled: options.includePreviouslyCalled,
+        });
       },
     });
   };
 
   const handleStopBulkCalling = () => {
     bulkAbortRef.current = true;
+    bulkSessionIdRef.current += 1;
     setBulkRunning(false);
-    setBulkQueue([]);
     setCooldownRemaining(0);
     setActiveCallBanner(null);
   };
