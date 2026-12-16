@@ -10,17 +10,20 @@ import {
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 import type {
+  BookingsSheetSyncResult,
+  CallDirection,
   CallHistoryEntry,
   CallStatus,
   ConversationLanguage,
   ExotelDiagnosticsResult,
+  InterestedSheetSyncResult,
   SheetSyncResult,
 } from '../types/calling';
 import {
   buildGoogleProviderCustomParams,
+  formatAuthErrorMessage,
   isSheetsTokenFresh,
   resolveAuthSessionFromFirebaseUser,
-  SHEETS_TOKEN_REFRESH_BUFFER_MS,
   type AuthSessionState,
 } from '../utils/authSession';
 
@@ -31,88 +34,21 @@ const auth = getAuth(app);
 
 // Explicitly persist the signed-in Google account in browser local storage / IndexedDB
 // so the user stays permanently logged in across reloads & restarts until manual sign-out.
-const persistenceReadyPromise = setPersistence(auth, browserLocalPersistence).catch(() => {
-  // Non-fatal fallback to Firebase default persistence
+void setPersistence(auth, browserLocalPersistence).catch(() => {
+  // Browser local persistence is already the Firebase Auth web default.
 });
 
-let isSigningIn = false;
 // Strictly in-memory OAuth access token cache (never stored in localStorage/sessionStorage)
 let cachedAccessToken: string | null = null;
 let cachedAccessTokenExpiresAtMs: number | null = null;
-let silentRefreshPromise: Promise<string | null> | null = null;
-let scheduledRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let inFlightSignInPromise: Promise<{ user: User; accessToken: string }> | null = null;
+
+export function getSignedInUserEmail(): string | null {
+  return auth.currentUser?.email ?? null;
+}
 
 type SessionListener = (session: AuthSessionState) => void;
 const sessionListeners = new Set<SessionListener>();
-
-interface GoogleOAuthTokenResponse {
-  access_token?: string;
-  expires_in?: number | string;
-  error?: string;
-}
-
-interface GoogleIdentityOAuth2 {
-  initTokenClient: (config: {
-    client_id: string;
-    scope: string;
-    hint?: string;
-    callback: (resp: GoogleOAuthTokenResponse) => void;
-    error_callback?: (err: { type?: string }) => void;
-  }) => {
-    requestAccessToken: (overrideConfig?: { prompt?: string; hint?: string }) => void;
-  };
-}
-
-declare global {
-  interface Window {
-    google?: {
-      accounts?: {
-        oauth2?: GoogleIdentityOAuth2;
-      };
-    };
-  }
-}
-
-let gisLoadPromise: Promise<GoogleIdentityOAuth2 | null> | null = null;
-
-function loadGoogleIdentityOAuth2(): Promise<GoogleIdentityOAuth2 | null> {
-  if (typeof window === 'undefined' || typeof document === 'undefined') {
-    return Promise.resolve(null);
-  }
-  if (window.google?.accounts?.oauth2) {
-    return Promise.resolve(window.google.accounts.oauth2);
-  }
-  if (gisLoadPromise) return gisLoadPromise;
-
-  gisLoadPromise = new Promise<GoogleIdentityOAuth2 | null>((resolve) => {
-    const existing = document.querySelector<HTMLScriptElement>(
-      'script[src="https://accounts.google.com/gsi/client"]'
-    );
-    if (existing) {
-      const checkInterval = window.setInterval(() => {
-        if (window.google?.accounts?.oauth2) {
-          window.clearInterval(checkInterval);
-          resolve(window.google.accounts.oauth2);
-        }
-      }, 100);
-      window.setTimeout(() => {
-        window.clearInterval(checkInterval);
-        resolve(window.google?.accounts?.oauth2 ?? null);
-      }, 4000);
-      return;
-    }
-
-    const script = document.createElement('script');
-    script.src = 'https://accounts.google.com/gsi/client';
-    script.async = true;
-    script.defer = true;
-    script.onload = () => resolve(window.google?.accounts?.oauth2 ?? null);
-    script.onerror = () => resolve(null);
-    document.head.appendChild(script);
-  });
-
-  return gisLoadPromise;
-}
 
 function getCurrentSessionSnapshot(): AuthSessionState {
   const user = auth.currentUser;
@@ -136,15 +72,7 @@ function emitSessionUpdate() {
   }
 }
 
-function clearScheduledTokenRefresh() {
-  if (scheduledRefreshTimer) {
-    clearTimeout(scheduledRefreshTimer);
-    scheduledRefreshTimer = null;
-  }
-}
-
 function setInMemoryAccessToken(token: string | null, expiresInSeconds: number = 3500) {
-  clearScheduledTokenRefresh();
   cachedAccessToken = token;
   if (!token) {
     cachedAccessTokenExpiresAtMs = null;
@@ -155,87 +83,6 @@ function setInMemoryAccessToken(token: string | null, expiresInSeconds: number =
   const ttlMs = Math.max(300_000, Math.round(expiresInSeconds * 1000));
   cachedAccessTokenExpiresAtMs = Date.now() + ttlMs;
   emitSessionUpdate();
-
-  // Proactively renew in memory ~2 minutes before expiry while the user stays logged in
-  const refreshDelayMs = Math.max(60_000, ttlMs - Math.max(120_000, SHEETS_TOKEN_REFRESH_BUFFER_MS));
-  scheduledRefreshTimer = setTimeout(() => {
-    const email = auth.currentUser?.email;
-    if (email) {
-      void trySilentSheetsTokenRefresh(email);
-    }
-  }, refreshDelayMs);
-}
-
-/**
- * Attempts a silent (zero-popup) in-memory Google Sheets OAuth access token refresh
- * for the currently signed-in account using Google Identity Services.
- * Fails quietly if the browser blocks silent renewal or origin is not GIS-allowlisted.
- */
-export async function trySilentSheetsTokenRefresh(emailHint?: string | null): Promise<string | null> {
-  const hint = (emailHint || auth.currentUser?.email || '').trim();
-  const clientId = (firebaseConfig as { oAuthClientId?: string }).oAuthClientId?.trim();
-  if (!hint || !clientId) return null;
-
-  if (
-    cachedAccessToken &&
-    isSheetsTokenFresh({
-      hasSheetsToken: true,
-      tokenExpiresAtMs: cachedAccessTokenExpiresAtMs,
-    })
-  ) {
-    return cachedAccessToken;
-  }
-
-  if (silentRefreshPromise) return silentRefreshPromise;
-
-  silentRefreshPromise = (async () => {
-    try {
-      const oauth2 = await loadGoogleIdentityOAuth2();
-      if (!oauth2) return null;
-
-      return await new Promise<string | null>((resolve) => {
-        let settled = false;
-        const finish = (token: string | null, expiresInSec?: number) => {
-          if (settled) return;
-          settled = true;
-          window.clearTimeout(timer);
-          if (token) {
-            setInMemoryAccessToken(token, expiresInSec ?? 3500);
-          }
-          resolve(token);
-        };
-
-        const timer = window.setTimeout(() => finish(null), 5000);
-
-        try {
-          const client = oauth2.initTokenClient({
-            client_id: clientId,
-            scope: SCOPES.join(' '),
-            hint,
-            callback: (resp) => {
-              if (resp && typeof resp.access_token === 'string' && resp.access_token.length > 20) {
-                const parsedExp = Number(resp.expires_in);
-                finish(
-                  resp.access_token,
-                  Number.isFinite(parsedExp) && parsedExp > 0 ? parsedExp : 3500
-                );
-              } else {
-                finish(null);
-              }
-            },
-            error_callback: () => finish(null),
-          });
-          client.requestAccessToken({ prompt: '', hint });
-        } catch {
-          finish(null);
-        }
-      });
-    } finally {
-      silentRefreshPromise = null;
-    }
-  })();
-
-  return silentRefreshPromise;
 }
 
 function buildConfiguredGoogleProvider(options?: {
@@ -261,7 +108,6 @@ export function initGoogleSheetsAuth(onSessionChange: SessionListener) {
 
   const unsubscribe = onAuthStateChanged(auth, (user: User | null) => {
     if (!user) {
-      clearScheduledTokenRefresh();
       cachedAccessToken = null;
       cachedAccessTokenExpiresAtMs = null;
       emitSessionUpdate();
@@ -269,12 +115,8 @@ export function initGoogleSheetsAuth(onSessionChange: SessionListener) {
     }
 
     // Keep the user permanently signed in across page reloads and browser restarts
+    // without launching unprompted popups on page load.
     emitSessionUpdate();
-
-    // Silently restore in-memory Google Sheets token in the background if not yet warm
-    if (!cachedAccessToken && !isSigningIn && user.email) {
-      void trySilentSheetsTokenRefresh(user.email);
-    }
   });
 
   return () => {
@@ -289,26 +131,38 @@ export async function signInWithGoogleSheets(options?: {
   user: User;
   accessToken: string;
 }> {
-  await persistenceReadyPromise;
-  try {
-    isSigningIn = true;
-    const currentEmail = auth.currentUser?.email ?? null;
-    const provider = buildConfiguredGoogleProvider({
-      currentUserEmail: options?.forceAccountSelection ? null : currentEmail,
-      forceAccountSelection: Boolean(options?.forceAccountSelection),
-    });
-    const result = await signInWithPopup(auth, provider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      throw new Error(
-        'Google sign-in completed, but no Google Sheets access token was returned.'
-      );
-    }
-    setInMemoryAccessToken(credential.accessToken, 3500);
-    return { user: result.user, accessToken: credential.accessToken };
-  } finally {
-    isSigningIn = false;
+  if (inFlightSignInPromise) {
+    return inFlightSignInPromise;
   }
+
+  const currentEmail = auth.currentUser?.email ?? null;
+  const provider = buildConfiguredGoogleProvider({
+    currentUserEmail: options?.forceAccountSelection ? null : currentEmail,
+    forceAccountSelection: Boolean(options?.forceAccountSelection),
+  });
+
+  // Invoke signInWithPopup synchronously inside the user click handler
+  // (without awaiting anything first) so browsers never block the popup.
+  const run = (async () => {
+    try {
+      const result = await signInWithPopup(auth, provider);
+      const credential = GoogleAuthProvider.credentialFromResult(result);
+      if (!credential?.accessToken) {
+        throw new Error(
+          'Google sign-in completed, but no Google Sheets access token was returned. Please try again and allow Google Sheets permission.'
+        );
+      }
+      setInMemoryAccessToken(credential.accessToken, 3500);
+      return { user: result.user, accessToken: credential.accessToken };
+    } catch (err) {
+      throw new Error(formatAuthErrorMessage(err));
+    } finally {
+      inFlightSignInPromise = null;
+    }
+  })();
+
+  inFlightSignInPromise = run;
+  return run;
 }
 
 export function getCachedSheetsAccessToken(): string | null {
@@ -325,21 +179,15 @@ export function getCachedSheetsAccessToken(): string | null {
 }
 
 /**
- * Returns a fresh Google Sheets OAuth access token from memory, attempting silent
- * background renewal first and falling back to an interactive login_hint popup only
- * when explicitly requested by a user action.
+ * Returns a fresh Google Sheets OAuth access token from memory, or invokes Firebase
+ * GoogleAuthProvider immediately on an explicit user click gesture (using login_hint
+ * for the already-signed-in account) to avoid popup blockers and GIS origin_mismatch errors.
  */
 export async function ensureSheetsAccessToken(options?: {
   interactive?: boolean;
 }): Promise<string | null> {
   const existing = getCachedSheetsAccessToken();
   if (existing) return existing;
-
-  const user = auth.currentUser;
-  if (user?.email) {
-    const silentToken = await trySilentSheetsTokenRefresh(user.email);
-    if (silentToken) return silentToken;
-  }
 
   if (options?.interactive) {
     const res = await signInWithGoogleSheets({ forceAccountSelection: false });
@@ -368,7 +216,6 @@ async function getIdentityBearerToken(): Promise<string | null> {
 }
 
 export async function signOutGoogleSheets(): Promise<void> {
-  clearScheduledTokenRefresh();
   cachedAccessToken = null;
   cachedAccessTokenExpiresAtMs = null;
   await auth.signOut();
@@ -406,14 +253,11 @@ async function authedBackendFetch<T>(
 
   let { res, data } = await runRequest(token);
 
-  // If the 1-hour OAuth access token expired mid-session, silently refresh once and retry transparently
-  if (res.status === 401 && data?.requiresRetryAuth && auth.currentUser?.email) {
+  // If the 1-hour OAuth access token expired mid-session, clear cache immediately and
+  // renew via Firebase OAuth on explicit user action.
+  if (res.status === 401) {
     setInMemoryAccessToken(null);
-    const refreshed = await trySilentSheetsTokenRefresh(auth.currentUser.email);
-    if (refreshed) {
-      token = refreshed;
-      ({ res, data } = await runRequest(token));
-    } else if (options?.interactiveAuthFallback) {
+    if (options?.interactiveAuthFallback && auth.currentUser?.email) {
       const reauthed = await signInWithGoogleSheets({ forceAccountSelection: false });
       token = reauthed.accessToken;
       ({ res, data } = await runRequest(token));
@@ -567,4 +411,335 @@ export async function verifyExotelConnection(): Promise<ExotelDiagnosticsResult>
     throw new Error(data?.error || `Exotel check failed (HTTP ${res.status})`);
   }
   return data as ExotelDiagnosticsResult;
+}
+
+export async function syncInterestedCustomersSheet(
+  spreadsheetId: string,
+  options?: {
+    primarySheetTab?: string;
+    totalCustomersInSheet?: number;
+    analyzePastCalls?: boolean;
+    interactiveAuthFallback?: boolean;
+  }
+): Promise<InterestedSheetSyncResult> {
+  return authedBackendFetch<InterestedSheetSyncResult>(
+    '/api/sheets/interested/sync',
+    {
+      spreadsheetId,
+      primarySheetTab: options?.primarySheetTab,
+      totalCustomersInSheet: options?.totalCustomersInSheet,
+      analyzePastCalls: Boolean(options?.analyzePastCalls),
+    },
+    { interactiveAuthFallback: Boolean(options?.interactiveAuthFallback) }
+  );
+}
+
+export async function recordCallInterestToSheet(
+  callSid: string,
+  options?: { totalCustomersInSheet?: number; interactiveAuthFallback?: boolean }
+): Promise<{
+  recorded: boolean;
+  sheetTab: string;
+  sheetGid: number | null;
+  inserted: number;
+  updated: number;
+  historyEntry: CallHistoryEntry;
+  interestedSheet: InterestedSheetSyncResult;
+}> {
+  return authedBackendFetch(
+    '/api/sheets/interested/record',
+    {
+      callSid,
+      totalCustomersInSheet: options?.totalCustomersInSheet,
+    },
+    { interactiveAuthFallback: Boolean(options?.interactiveAuthFallback) }
+  );
+}
+
+export async function ensureInterestedCustomersSheet(
+  spreadsheetId: string,
+  options?: {
+    primarySheetTab?: string;
+    totalCustomersInSheet?: number;
+    interactiveAuthFallback?: boolean;
+  }
+): Promise<{
+  syncedCallsCount: number;
+  interestedSheet: InterestedSheetSyncResult;
+}> {
+  return authedBackendFetch(
+    '/api/sheets/interested/ensure',
+    {
+      spreadsheetId,
+      primarySheetTab: options?.primarySheetTab,
+      totalCustomersInSheet: options?.totalCustomersInSheet,
+    },
+    { interactiveAuthFallback: options?.interactiveAuthFallback ?? true }
+  );
+}
+
+export interface InboundServerConfig {
+  language: ConversationLanguage;
+  voiceName: string;
+  inboundGreeting: string;
+  inboundPrompt: string;
+  updatedAt?: string;
+}
+
+export async function fetchInboundServerConfig(): Promise<InboundServerConfig | null> {
+  const token = await getIdentityBearerToken();
+  if (!token) return null;
+  const res = await fetch('/api/config/inbound', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) return null;
+  const data = (await res.json().catch(() => ({}))) as { config?: InboundServerConfig };
+  return data.config ?? null;
+}
+
+export async function saveInboundServerConfig(payload: {
+  language: ConversationLanguage;
+  voiceName: string;
+  inboundGreeting: string;
+  inboundPrompt: string;
+}): Promise<InboundServerConfig> {
+  const token = await getIdentityBearerToken();
+  if (!token) {
+    throw new Error('Sign in with Google to save inbound agent configuration.');
+  }
+  const res = await fetch('/api/config/inbound', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Unable to save inbound config (HTTP ${res.status})`);
+  }
+  return data.config as InboundServerConfig;
+}
+
+export async function fetchServerBookings(
+  spreadsheetId?: string
+): Promise<BookingsSheetSyncResult> {
+  const token = await getIdentityBearerToken();
+  if (!token) {
+    return {
+      spreadsheetId: spreadsheetId || null,
+      spreadsheetTitle: null,
+      sheetTab: 'Bookings',
+      sheetGid: null,
+      sheetExists: false,
+      bookings: [],
+      totalInboundCalls: 0,
+      confirmedBookings: 0,
+      syncedToSheetCount: 0,
+      pendingSyncCount: 0,
+      syncedAt: new Date().toISOString(),
+    };
+  }
+  const query = spreadsheetId ? `?spreadsheetId=${encodeURIComponent(spreadsheetId)}` : '';
+  const res = await fetch(`/api/bookings${query}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Unable to fetch inbound bookings (HTTP ${res.status})`);
+  }
+  return data as BookingsSheetSyncResult;
+}
+
+export async function syncBookingsSheet(
+  spreadsheetId: string,
+  options?: { ensureTab?: boolean; interactiveAuthFallback?: boolean }
+): Promise<BookingsSheetSyncResult> {
+  return authedBackendFetch<BookingsSheetSyncResult>(
+    '/api/sheets/bookings/sync',
+    {
+      spreadsheetId,
+      ensureTab: Boolean(options?.ensureTab),
+    },
+    { interactiveAuthFallback: Boolean(options?.interactiveAuthFallback) }
+  );
+}
+
+export async function triggerInboundBookingDemoCall(params: {
+  callerPhone?: string;
+  callerName?: string;
+  language: ConversationLanguage;
+  voiceName: string;
+  inboundGreeting: string;
+  inboundPrompt: string;
+  spreadsheetId?: string;
+}): Promise<{
+  callSid: string;
+  ticket: string;
+  status: CallStatus;
+  historyEntry: CallHistoryEntry;
+}> {
+  // Prefer cached Google Sheets OAuth token so connected spreadsheets auto-sync Bookings on call end,
+  // while falling back seamlessly to Firebase ID token so Inbound Demo works even without a linked sheet.
+  const token = getCachedSheetsAccessToken() || (await getIdentityBearerToken());
+  if (!token) {
+    throw new Error('Sign in with Google first to test the Inbound Booking Demo.');
+  }
+  const res = await fetch('/api/calls/inbound-demo', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Unable to start Inbound Booking Demo (HTTP ${res.status})`);
+  }
+  return data as {
+    callSid: string;
+    ticket: string;
+    status: CallStatus;
+    historyEntry: CallHistoryEntry;
+  };
+}
+
+export type RealtimeServerEventType =
+  | 'call_finalized'
+  | 'interest_updated'
+  | 'inbound_call_started'
+  | 'booking_saved'
+  | 'bookings_updated';
+
+export interface RealtimeServerEvent {
+  type: RealtimeServerEventType;
+  callSid?: string;
+  callDirection?: CallDirection;
+  spreadsheetId?: string;
+  interested?: boolean;
+  interestedSheetSynced?: boolean;
+  bookingCaptured?: boolean;
+  bookingSheetSynced?: boolean;
+  categories?: string[];
+  at?: string;
+}
+
+export async function openRealtimeEventStream(
+  onEvent: (event: RealtimeServerEvent) => void
+): Promise<() => void> {
+  let closed = false;
+  let activeEs: EventSource | null = null;
+  let reconnectTimer: number | null = null;
+  let retryDelayMs = 2000;
+
+  const scheduleReconnect = () => {
+    if (closed) return;
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+    }
+    const waitMs = retryDelayMs;
+    retryDelayMs = Math.min(30_000, retryDelayMs * 2);
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      void connect();
+    }, waitMs);
+  };
+
+  const handleNamed = (type: RealtimeServerEventType) => (e: MessageEvent) => {
+    try {
+      const parsed = JSON.parse(String(e.data || '{}')) as Record<string, unknown>;
+      onEvent({
+        type,
+        callSid: typeof parsed.callSid === 'string' ? parsed.callSid : undefined,
+        callDirection:
+          parsed.callDirection === 'inbound' || parsed.callDirection === 'outbound'
+            ? parsed.callDirection
+            : undefined,
+        spreadsheetId: typeof parsed.spreadsheetId === 'string' ? parsed.spreadsheetId : undefined,
+        interested: typeof parsed.interested === 'boolean' ? parsed.interested : undefined,
+        interestedSheetSynced:
+          typeof parsed.interestedSheetSynced === 'boolean'
+            ? parsed.interestedSheetSynced
+            : undefined,
+        bookingCaptured:
+          typeof parsed.bookingCaptured === 'boolean' ? parsed.bookingCaptured : undefined,
+        bookingSheetSynced:
+          typeof parsed.bookingSheetSynced === 'boolean' ? parsed.bookingSheetSynced : undefined,
+        categories: Array.isArray(parsed.categories)
+          ? (parsed.categories as string[])
+          : undefined,
+        at: typeof parsed.at === 'string' ? parsed.at : undefined,
+      });
+    } catch {
+      onEvent({ type });
+    }
+  };
+
+  const connect = async () => {
+    if (closed) return;
+    const token = await getIdentityBearerToken();
+    if (!token || closed) {
+      scheduleReconnect();
+      return;
+    }
+
+    try {
+      const ticketRes = await fetch('/api/events/ticket', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!ticketRes.ok || closed) {
+        scheduleReconnect();
+        return;
+      }
+      const { ticket } = (await ticketRes.json().catch(() => ({}))) as { ticket?: string };
+      if (!ticket || closed) {
+        scheduleReconnect();
+        return;
+      }
+
+      if (activeEs) {
+        activeEs.close();
+        activeEs = null;
+      }
+
+      const es = new EventSource(`/api/events?ticket=${encodeURIComponent(ticket)}`);
+      activeEs = es;
+
+      es.addEventListener('connected', () => {
+        retryDelayMs = 2000;
+      });
+      es.addEventListener('call_finalized', handleNamed('call_finalized') as EventListener);
+      es.addEventListener('interest_updated', handleNamed('interest_updated') as EventListener);
+      es.addEventListener(
+        'inbound_call_started',
+        handleNamed('inbound_call_started') as EventListener
+      );
+      es.addEventListener('booking_saved', handleNamed('booking_saved') as EventListener);
+      es.addEventListener('bookings_updated', handleNamed('bookings_updated') as EventListener);
+      es.onerror = () => {
+        es.close();
+        if (activeEs === es) activeEs = null;
+        scheduleReconnect();
+      };
+    } catch {
+      scheduleReconnect();
+    }
+  };
+
+  await connect();
+
+  return () => {
+    closed = true;
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (activeEs) {
+      activeEs.close();
+      activeEs = null;
+    }
+  };
 }

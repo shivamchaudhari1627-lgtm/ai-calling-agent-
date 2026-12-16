@@ -85,3 +85,39 @@ export function buildGoogleProviderCustomParams(params: {
   }
   return {};
 }
+
+/**
+ * Translates raw Firebase Auth / Google OAuth error objects into clear,
+ * actionable plain-English messages instead of raw SDK strings.
+ */
+export function formatAuthErrorMessage(err: unknown, fallback = 'Google sign-in failed.'): string {
+  const code =
+    typeof err === 'object' && err !== null && 'code' in err
+      ? String((err as { code?: unknown }).code || '')
+      : '';
+  const rawMessage = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  const combined = `${code} ${rawMessage}`.toLowerCase();
+
+  if (combined.includes('auth/popup-blocked')) {
+    return 'Google sign-in popup was blocked by your browser. Allow popups for this site and click again.';
+  }
+  if (combined.includes('auth/popup-closed-by-user')) {
+    return 'Google sign-in popup was closed before completing sign-in. Click again to continue.';
+  }
+  if (combined.includes('auth/cancelled-popup-request')) {
+    return 'Another Google sign-in window is already open. Complete or close it and try again.';
+  }
+  if (combined.includes('auth/unauthorized-domain')) {
+    const host =
+      typeof window !== 'undefined' && window.location?.hostname
+        ? window.location.hostname
+        : 'this domain';
+    return `This domain (${host}) is not authorized in Firebase Authentication. Add "${host}" under Firebase Console → Authentication → Settings → Authorized domains.`;
+  }
+  if (combined.includes('auth/network-request-failed')) {
+    return 'Network error while contacting Google Sign-In. Check your internet connection and try again.';
+  }
+
+  return rawMessage.trim() || fallback;
+}
+

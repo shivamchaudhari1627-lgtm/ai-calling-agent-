@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildGoogleProviderCustomParams,
+  formatAuthErrorMessage,
   isSheetsTokenFresh,
   resolveAuthSessionFromFirebaseUser,
   SHEETS_TOKEN_REFRESH_BUFFER_MS,
@@ -62,4 +63,27 @@ test('buildGoogleProviderCustomParams uses login_hint for logged-in account rene
     prompt: 'select_account',
   });
   assert.deepEqual(buildGoogleProviderCustomParams({}), {});
+});
+
+test('formatAuthErrorMessage translates Firebase Auth error codes cleanly', () => {
+  assert.match(
+    formatAuthErrorMessage(new Error('Firebase: Error (auth/popup-blocked).')),
+    /popup was blocked/i
+  );
+  assert.match(
+    formatAuthErrorMessage({ code: 'auth/popup-closed-by-user', message: 'closed' }),
+    /closed before completing/i
+  );
+  assert.match(
+    formatAuthErrorMessage(new Error('Firebase: Error (auth/cancelled-popup-request).')),
+    /already open/i
+  );
+  assert.match(
+    formatAuthErrorMessage(new Error('Firebase: Error (auth/unauthorized-domain).')),
+    /Authorized domains/i
+  );
+  assert.equal(
+    formatAuthErrorMessage(new Error('Enter a valid Google Sheets URL.')),
+    'Enter a valid Google Sheets URL.'
+  );
 });

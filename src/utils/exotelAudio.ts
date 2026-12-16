@@ -255,11 +255,14 @@ export function formatExotelDialNumber(phone: string): string {
 }
 
 /**
- * Parses `row=2|name=Priya Sharma|phone=+919820411209|lang=Hinglish|voice=Kore` CustomField metadata from Exotel.
+ * Parses `row=2|name=Priya Sharma|phone=+919820411209|lang=Hinglish|voice=Kore|customerId=...|sheetId=...` CustomField metadata from Exotel.
  * Safely strips surrounding double/single quotes that Exotel's API sometimes wraps around CustomField.
  */
 export function parseExotelCustomField(customField?: string): {
   rowNumber?: number;
+  customerId?: string;
+  sheetId?: string;
+  mode?: 'outbound' | 'inbound';
   name?: string;
   phone?: string;
   language?: 'Hindi' | 'English' | 'Hinglish';
@@ -269,6 +272,9 @@ export function parseExotelCustomField(customField?: string): {
   if (!cleaned) return {};
   const result: {
     rowNumber?: number;
+    customerId?: string;
+    sheetId?: string;
+    mode?: 'outbound' | 'inbound';
     name?: string;
     phone?: string;
     language?: 'Hindi' | 'English' | 'Hinglish';
@@ -279,9 +285,15 @@ export function parseExotelCustomField(customField?: string): {
     if (eqIdx <= 0) continue;
     const key = cleanEnvValue(part.slice(0, eqIdx)).toLowerCase();
     const val = cleanEnvValue(part.slice(eqIdx + 1));
-    if (key === 'row') {
+    if (key === 'row' || key === 'rownumber') {
       const n = Number(val);
       if (Number.isFinite(n) && n >= 1) result.rowNumber = n;
+    } else if ((key === 'customerid' || key === 'id') && val) {
+      result.customerId = val;
+    } else if ((key === 'sheetid' || key === 'spreadsheetid') && val) {
+      result.sheetId = val;
+    } else if (key === 'mode' && (val.toLowerCase() === 'outbound' || val.toLowerCase() === 'inbound')) {
+      result.mode = val.toLowerCase() as 'outbound' | 'inbound';
     } else if (key === 'name' && val) {
       result.name = val;
     } else if (key === 'phone' && val) {
@@ -293,6 +305,107 @@ export function parseExotelCustomField(customField?: string): {
     }
   }
   return result;
+}
+
+export interface ExotelCallModeResult {
+  mode: 'outbound' | 'inbound';
+  reason: 'explicit_inbound' | 'outbound_metadata' | 'matched_active_outbound_call' | 'inbound_direct_call';
+  callerPhone: string;
+  hasOutboundMetadata: boolean;
+  parsedCustom: ReturnType<typeof parseExotelCustomField>;
+}
+
+/**
+ * Determines whether an incoming Exotel Media Stream `start` event belongs to an Outbound
+ * campaign call or an Inbound customer booking call dialed directly to the ExoPhone.
+ */
+export function detectExotelCallMode(params: {
+  customRaw?: string;
+  customParams?: Record<string, unknown>;
+  from?: string;
+  to?: string;
+  hasMatchedOutboundRecord?: boolean;
+}): ExotelCallModeResult {
+  const parsedCustom = parseExotelCustomField(params.customRaw);
+  const extra = params.customParams && typeof params.customParams === 'object' ? params.customParams : {};
+
+  const pickParam = (...keys: string[]): string => {
+    for (const k of keys) {
+      const v = extra[k];
+      if (v !== undefined && v !== null && String(v).trim()) {
+        return cleanEnvValue(String(v));
+      }
+    }
+    return '';
+  };
+
+  if (!parsedCustom.rowNumber) {
+    const rawRow = pickParam('rowNumber', 'row_number', 'row');
+    const n = Number(rawRow);
+    if (Number.isFinite(n) && n >= 1) parsedCustom.rowNumber = n;
+  }
+  if (!parsedCustom.customerId) {
+    const cid = pickParam('customerId', 'customer_id');
+    if (cid) parsedCustom.customerId = cid;
+  }
+  if (!parsedCustom.sheetId) {
+    const sid = pickParam('sheetId', 'sheet_id', 'spreadsheetId', 'spreadsheet_id');
+    if (sid) parsedCustom.sheetId = sid;
+  }
+  if (!parsedCustom.mode) {
+    const rawMode = pickParam('mode', 'callDirection', 'call_direction').toLowerCase();
+    if (rawMode === 'outbound' || rawMode === 'inbound') {
+      parsedCustom.mode = rawMode;
+    }
+  }
+
+  const cleanFrom = cleanEnvValue(params.from);
+  const cleanTo = cleanEnvValue(params.to);
+
+  if (parsedCustom.mode === 'inbound') {
+    return {
+      mode: 'inbound',
+      reason: 'explicit_inbound',
+      callerPhone: cleanFrom || parsedCustom.phone || cleanTo || 'Unknown Caller',
+      hasOutboundMetadata: false,
+      parsedCustom,
+    };
+  }
+
+  const hasOutboundMetadata = Boolean(
+    parsedCustom.mode === 'outbound' ||
+      parsedCustom.rowNumber !== undefined ||
+      parsedCustom.customerId ||
+      parsedCustom.sheetId
+  );
+
+  if (hasOutboundMetadata) {
+    return {
+      mode: 'outbound',
+      reason: 'outbound_metadata',
+      callerPhone: parsedCustom.phone || cleanFrom || cleanTo || '',
+      hasOutboundMetadata: true,
+      parsedCustom,
+    };
+  }
+
+  if (params.hasMatchedOutboundRecord) {
+    return {
+      mode: 'outbound',
+      reason: 'matched_active_outbound_call',
+      callerPhone: cleanTo || cleanFrom || '',
+      hasOutboundMetadata: false,
+      parsedCustom,
+    };
+  }
+
+  return {
+    mode: 'inbound',
+    reason: 'inbound_direct_call',
+    callerPhone: cleanFrom || cleanTo || 'Unknown Caller',
+    hasOutboundMetadata: false,
+    parsedCustom,
+  };
 }
 
 const EXOTEL_VOICEBOT_PATHS = new Set([
@@ -368,10 +481,18 @@ export function extractExotelStartMetadata(
   to: string;
   sampleRate: 8000 | 16000 | 24000;
   customRaw: string;
+  customParams: Record<string, unknown>;
 } {
   const start = (msg?.start && typeof msg.start === 'object' ? msg.start : {}) as Record<string, any>;
-  const customParams =
+  const rawCustomParams =
     start.custom_parameters || start.customParameters || msg.custom_parameters || {};
+  const customParams: Record<string, unknown> =
+    rawCustomParams && typeof rawCustomParams === 'object' ? { ...rawCustomParams } : {};
+  if (queryParams) {
+    for (const [k, v] of queryParams.entries()) {
+      if (!(k in customParams)) customParams[k] = v;
+    }
+  }
 
   const streamSid =
     String(
@@ -416,6 +537,7 @@ export function extractExotelStartMetadata(
     to,
     sampleRate,
     customRaw,
+    customParams,
   };
 }
 

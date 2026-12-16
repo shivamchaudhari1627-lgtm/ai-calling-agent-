@@ -1,16 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BarChart3,
   FileSpreadsheet,
   History,
   Menu,
   Mic,
+  PhoneIncoming,
   RefreshCw,
   Users,
   X,
 } from 'lucide-react';
 import type {
   AgentConfig,
+  BookingsSheetSyncResult,
   CallHistoryEntry,
+  EquipmentInterestAnalytics,
+  InboundBookingRecord,
+  InterestedCustomerRecord,
+  InterestedSheetSyncResult,
   ServerCapabilities,
   SheetColumnMap,
   SheetCustomer,
@@ -20,19 +27,40 @@ import {
   getDefaultPromptForLanguage,
 } from './utils/sheetSchema';
 import {
+  BOOKINGS_SHEET_TAB_NAME,
+  getDefaultInboundGreetingForLanguage,
+  getDefaultInboundPromptForLanguage,
+} from './utils/inboundBookings';
+import {
+  computeEquipmentInterestAnalytics,
+  INTERESTED_SHEET_TAB_NAME,
+} from './utils/interestAnalytics';
+import {
+  ensureInterestedCustomersSheet,
+  ensureSheetsAccessToken,
+  fetchInboundServerConfig,
+  fetchServerBookings,
   fetchServerCallHistory,
   fetchServerCapabilities,
   getCachedSheetsAccessToken,
+  getSignedInUserEmail,
   initGoogleSheetsAuth,
+  openRealtimeEventStream,
   pollServerCallStatus,
+  recordCallInterestToSheet,
+  saveInboundServerConfig,
   signInWithGoogleSheets,
   signOutGoogleSheets,
+  syncBookingsSheet,
   syncConnectedSheet,
+  syncInterestedCustomersSheet,
+  triggerInboundBookingDemoCall,
   triggerVerifiedOutboundCall,
   triggerVerifiedVoiceDemoCall,
   updateSheetCallStatus,
 } from './services/googleSheetsClient';
 import {
+  formatAuthErrorMessage,
   INITIAL_AUTH_SESSION_STATE,
   type AuthSessionState,
 } from './utils/authSession';
@@ -51,11 +79,13 @@ import {
   CustomersDashboardView,
   type GroupCallStartOptions,
 } from './components/CustomersDashboardView';
+import { BookingsView } from './components/BookingsView';
+import { InterestAnalyticsView } from './components/InterestAnalyticsView';
 import { CallHistoryView } from './components/CallHistoryView';
 import { VoiceSettingsView } from './components/VoiceSettingsView';
 import { SheetSettingsView } from './components/SheetSettingsView';
 
-type NavTab = 'customers' | 'history' | 'voice' | 'sheet';
+type NavTab = 'customers' | 'bookings' | 'analytics' | 'history' | 'voice' | 'sheet';
 
 const PREFS_STORAGE_KEY = 'vaanidial_preferences_v2';
 
@@ -63,6 +93,8 @@ const DEFAULT_AGENT_CONFIG: AgentConfig = {
   language: 'Hinglish',
   voiceName: 'Kore',
   systemPrompt: getDefaultPromptForLanguage('Hinglish'),
+  inboundGreeting: getDefaultInboundGreetingForLanguage('Hinglish'),
+  inboundPrompt: getDefaultInboundPromptForLanguage('Hinglish'),
   gapSeconds: 30,
   respectDndColumn: true,
   autoSyncIntervalSeconds: 15,
@@ -85,12 +117,23 @@ function loadPreferences(): SavedPrefs {
       };
     }
     const parsed = JSON.parse(raw) as Partial<SavedPrefs>;
+    const mergedLang = parsed.agentConfig?.language || DEFAULT_AGENT_CONFIG.language;
     return {
       spreadsheetUrl: typeof parsed.spreadsheetUrl === 'string' ? parsed.spreadsheetUrl : '',
       sheetTab: typeof parsed.sheetTab === 'string' ? parsed.sheetTab : '',
       agentConfig: {
         ...DEFAULT_AGENT_CONFIG,
         ...(parsed.agentConfig || {}),
+        inboundGreeting:
+          typeof parsed.agentConfig?.inboundGreeting === 'string' &&
+          parsed.agentConfig.inboundGreeting.trim()
+            ? parsed.agentConfig.inboundGreeting
+            : getDefaultInboundGreetingForLanguage(mergedLang),
+        inboundPrompt:
+          typeof parsed.agentConfig?.inboundPrompt === 'string' &&
+          parsed.agentConfig.inboundPrompt.trim()
+            ? parsed.agentConfig.inboundPrompt
+            : getDefaultInboundPromptForLanguage(mergedLang),
       },
     };
   } catch {
@@ -104,6 +147,8 @@ function loadPreferences(): SavedPrefs {
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'customers', label: 'Customers', icon: Users },
+  { id: 'bookings', label: 'Inbound Bookings', icon: PhoneIncoming },
+  { id: 'analytics', label: 'Interest Analytics', icon: BarChart3 },
   { id: 'history', label: 'Call History', icon: History },
   { id: 'voice', label: 'Voice & Script', icon: Mic },
   { id: 'sheet', label: 'Sheet Settings', icon: FileSpreadsheet },
@@ -149,6 +194,45 @@ export default function App() {
   const [cooldownRemaining, setCooldownRemaining] = useState(0);
   const [pendingAuthRequest, setPendingAuthRequest] = useState<OutboundAuthRequest | null>(null);
   const [activeVoiceDemo, setActiveVoiceDemo] = useState<ActiveVoiceDemoSession | null>(null);
+
+  // Live Interested Customers sheet & percentage-based analytics state
+  const [interestedRecords, setInterestedRecords] = useState<InterestedCustomerRecord[]>([]);
+  const [interestedSheetTab, setInterestedSheetTab] = useState<string>(INTERESTED_SHEET_TAB_NAME);
+  const [interestedSheetGid, setInterestedSheetGid] = useState<number | null>(null);
+  const [interestedSheetExists, setInterestedSheetExists] = useState(false);
+  const [interestedLastSyncedAt, setInterestedLastSyncedAt] = useState<string | null>(null);
+  const [isSyncingInterests, setIsSyncingInterests] = useState(false);
+  const [interestError, setInterestError] = useState<string | null>(null);
+
+  // Inbound Bookings durable server + Google Sheet "Bookings" tab state
+  const [inboundBookings, setInboundBookings] = useState<InboundBookingRecord[]>([]);
+  const [totalInboundCalls, setTotalInboundCalls] = useState(0);
+  const [confirmedBookingsCount, setConfirmedBookingsCount] = useState(0);
+  const [syncedBookingsCount, setSyncedBookingsCount] = useState(0);
+  const [pendingBookingSyncCount, setPendingBookingSyncCount] = useState(0);
+  const [bookingsSheetTab, setBookingsSheetTab] = useState<string>(BOOKINGS_SHEET_TAB_NAME);
+  const [bookingsSheetGid, setBookingsSheetGid] = useState<number | null>(null);
+  const [bookingsSheetExists, setBookingsSheetExists] = useState(false);
+  const [bookingsLastSyncedAt, setBookingsLastSyncedAt] = useState<string | null>(null);
+  const [isSyncingBookings, setIsSyncingBookings] = useState(false);
+  const [bookingsError, setBookingsError] = useState<string | null>(null);
+  const [isSavingInboundConfig, setIsSavingInboundConfig] = useState(false);
+  const [inboundConfigSavedAt, setInboundConfigSavedAt] = useState<string | null>(null);
+  const inboundConfigHydratedRef = useRef(false);
+
+  // Always derive percentage analytics live from synced sheet rows + live customer list count
+  const interestedAnalytics = useMemo<EquipmentInterestAnalytics>(
+    () =>
+      computeEquipmentInterestAnalytics(interestedRecords, {
+        totalCustomersInSheet: customers.length,
+      }),
+    [interestedRecords, customers.length]
+  );
+
+  const customersCountRef = useRef(customers.length);
+  customersCountRef.current = customers.length;
+  const connectedTabRef = useRef(connectedTab);
+  connectedTabRef.current = connectedTab;
 
   const bulkAbortRef = useRef(false);
   const bulkSessionIdRef = useRef(0);
@@ -198,14 +282,158 @@ export default function App() {
     }
   }, []);
 
+  const applyBookingsResult = useCallback(
+    (result: BookingsSheetSyncResult, preserveSheetMeta: boolean = false) => {
+      setInboundBookings(result.bookings);
+      setTotalInboundCalls(result.totalInboundCalls);
+      setConfirmedBookingsCount(result.confirmedBookings);
+      setSyncedBookingsCount(result.syncedToSheetCount);
+      setPendingBookingSyncCount(result.pendingSyncCount);
+      if (!preserveSheetMeta) {
+        setBookingsSheetTab(result.sheetTab || BOOKINGS_SHEET_TAB_NAME);
+        setBookingsSheetGid(result.sheetGid);
+        setBookingsSheetExists(result.sheetExists);
+      }
+      setBookingsLastSyncedAt(
+        new Intl.DateTimeFormat('en-IN', {
+          timeZone: 'Asia/Kolkata',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+          hour12: true,
+        }).format(new Date(result.syncedAt))
+      );
+    },
+    []
+  );
+
+  const handleRefreshServerBookings = useCallback(
+    async (overrideSpreadsheetId?: string) => {
+      if (!googleUserEmail) {
+        setInboundBookings([]);
+        setTotalInboundCalls(0);
+        setConfirmedBookingsCount(0);
+        setSyncedBookingsCount(0);
+        setPendingBookingSyncCount(0);
+        return;
+      }
+      try {
+        const res = await fetchServerBookings(
+          overrideSpreadsheetId || connectedSpreadsheetId || undefined
+        );
+        applyBookingsResult(res, true);
+      } catch {
+        // non-fatal
+      }
+    },
+    [googleUserEmail, connectedSpreadsheetId, applyBookingsResult]
+  );
+
+  const handleSyncBookings = useCallback(
+    async (
+      overrideSpreadsheetId?: string,
+      silent: boolean = false,
+      ensureTab: boolean = false
+    ) => {
+      const targetId = overrideSpreadsheetId || connectedSpreadsheetId;
+      if (!targetId) {
+        await handleRefreshServerBookings();
+        return;
+      }
+      if (silent && !getCachedSheetsAccessToken()) {
+        await handleRefreshServerBookings(targetId);
+        return;
+      }
+
+      if (!silent) {
+        setIsSyncingBookings(true);
+        setBookingsError(null);
+      }
+      try {
+        const res = await syncBookingsSheet(targetId, {
+          ensureTab,
+          interactiveAuthFallback: !silent,
+        });
+        applyBookingsResult(res, false);
+        if (!silent) setBookingsError(null);
+      } catch (err) {
+        if (!silent) {
+          setBookingsError(
+            formatAuthErrorMessage(err, 'Unable to sync Inbound Bookings Google Sheet.')
+          );
+        }
+      } finally {
+        if (!silent) setIsSyncingBookings(false);
+      }
+    },
+    [connectedSpreadsheetId, applyBookingsResult, handleRefreshServerBookings]
+  );
+
   useEffect(() => {
     void refreshCapabilities();
     if (googleUserEmail) {
       void fetchCallHistory();
+      void handleRefreshServerBookings();
+      if (!inboundConfigHydratedRef.current) {
+        inboundConfigHydratedRef.current = true;
+        void fetchInboundServerConfig().then((srvCfg) => {
+          if (!srvCfg) return;
+          setAgentConfig((prev) => ({
+            ...prev,
+            inboundGreeting: srvCfg.inboundGreeting || prev.inboundGreeting,
+            inboundPrompt: srvCfg.inboundPrompt || prev.inboundPrompt,
+          }));
+        });
+      }
     } else {
       setCallHistory([]);
+      inboundConfigHydratedRef.current = false;
     }
-  }, [googleUserEmail, hasSheetsAccessToken, refreshCapabilities, fetchCallHistory]);
+  }, [
+    googleUserEmail,
+    hasSheetsAccessToken,
+    refreshCapabilities,
+    fetchCallHistory,
+    handleRefreshServerBookings,
+  ]);
+
+  // Auto-sync editable Inbound Greeting & Booking Instructions to server for direct ExoPhone calls
+  useEffect(() => {
+    if (!googleUserEmail || !inboundConfigHydratedRef.current) return;
+    const timer = window.setTimeout(() => {
+      setIsSavingInboundConfig(true);
+      void saveInboundServerConfig({
+        language: agentConfig.language,
+        voiceName: agentConfig.voiceName,
+        inboundGreeting: agentConfig.inboundGreeting,
+        inboundPrompt: agentConfig.inboundPrompt,
+      })
+        .then(() => {
+          setInboundConfigSavedAt(
+            new Intl.DateTimeFormat('en-IN', {
+              timeZone: 'Asia/Kolkata',
+              hour: '2-digit',
+              minute: '2-digit',
+              hour12: true,
+            }).format(new Date())
+          );
+        })
+        .catch(() => {
+          // non-fatal
+        })
+        .finally(() => {
+          setIsSavingInboundConfig(false);
+        });
+    }, 650);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    googleUserEmail,
+    agentConfig.language,
+    agentConfig.voiceName,
+    agentConfig.inboundGreeting,
+    agentConfig.inboundPrompt,
+  ]);
 
   // Persistent Google Account OAuth listener (stays signed in until manual logout)
   useEffect(() => {
@@ -219,9 +447,87 @@ export default function App() {
     setAgentConfig((prev) => ({ ...prev, ...partial }));
   }, []);
 
+  const applyInterestedSheetResult = useCallback((result: InterestedSheetSyncResult) => {
+    setInterestedRecords(result.records);
+    setInterestedSheetTab(result.sheetTab || INTERESTED_SHEET_TAB_NAME);
+    setInterestedSheetGid(result.sheetGid);
+    setInterestedSheetExists(result.sheetExists);
+    setInterestedLastSyncedAt(
+      new Intl.DateTimeFormat('en-IN', {
+        timeZone: 'Asia/Kolkata',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: true,
+      }).format(new Date(result.syncedAt))
+    );
+  }, []);
+
+  const handleSyncInterestedSheet = useCallback(
+    async (
+      overrideSpreadsheetId?: string,
+      overrideCustomerCount?: number,
+      silent: boolean = false,
+      options?: { primarySheetTab?: string; analyzePastCalls?: boolean }
+    ) => {
+      const targetId = overrideSpreadsheetId || connectedSpreadsheetId;
+      if (!targetId) return;
+      if (silent && !getCachedSheetsAccessToken()) return;
+
+      if (!silent) {
+        setIsSyncingInterests(true);
+        setInterestError(null);
+      }
+      try {
+        const res = await syncInterestedCustomersSheet(targetId, {
+          primarySheetTab: options?.primarySheetTab ?? (connectedTabRef.current || undefined),
+          totalCustomersInSheet:
+            typeof overrideCustomerCount === 'number'
+              ? overrideCustomerCount
+              : customersCountRef.current,
+          analyzePastCalls: Boolean(options?.analyzePastCalls),
+          interactiveAuthFallback: !silent,
+        });
+        applyInterestedSheetResult(res);
+        if (!silent) setInterestError(null);
+      } catch (err) {
+        if (!silent) {
+          setInterestError(
+            formatAuthErrorMessage(err, 'Unable to sync Interested Customers analytics.')
+          );
+        }
+      } finally {
+        if (!silent) setIsSyncingInterests(false);
+      }
+    },
+    [connectedSpreadsheetId, applyInterestedSheetResult]
+  );
+
+  const handleEnsureInterestedSheet = useCallback(async () => {
+    if (!connectedSpreadsheetId) return;
+    setIsSyncingInterests(true);
+    setInterestError(null);
+    try {
+      const res = await ensureInterestedCustomersSheet(connectedSpreadsheetId, {
+        primarySheetTab: connectedTabRef.current || undefined,
+        totalCustomersInSheet: customersCountRef.current,
+        interactiveAuthFallback: true,
+      });
+      applyInterestedSheetResult(res.interestedSheet);
+      void fetchCallHistory();
+    } catch (err) {
+      setInterestError(
+        formatAuthErrorMessage(err, 'Unable to initialize Interested Customers sheet.')
+      );
+    } finally {
+      setIsSyncingInterests(false);
+    }
+  }, [connectedSpreadsheetId, applyInterestedSheetResult, fetchCallHistory]);
+
   const handleSyncSheet = useCallback(
     async (overrideTab?: string, silent: boolean = false) => {
-      if (!googleUserEmail) {
+      const signedInEmail = googleUserEmail || getSignedInUserEmail();
+      if (!signedInEmail) {
         if (!silent) {
           setSheetError('Sign in with Google first to sync your Google Sheet.');
         }
@@ -256,10 +562,12 @@ export default function App() {
         setConnectedSpreadsheetId(result.spreadsheetId);
         setConnectedSheetTitle(result.spreadsheetTitle);
         setConnectedTab(result.sheetTab);
+        connectedTabRef.current = result.sheetTab;
         setAvailableTabs(result.tabs);
         setSheetHeaders(result.headers);
         setColumnMap(result.columnMap);
         setCustomers(result.customers);
+        customersCountRef.current = result.customers.length;
         setLastSyncedAt(
           new Intl.DateTimeFormat('en-IN', {
             timeZone: 'Asia/Kolkata',
@@ -270,18 +578,95 @@ export default function App() {
           }).format(new Date(result.syncedAt))
         );
         if (!silent) setSheetError(null);
+        // Keep Interested Customers analytics and Inbound Bookings synced automatically alongside primary sheet
+        void handleSyncInterestedSheet(result.spreadsheetId, result.customers.length, true, {
+          primarySheetTab: result.sheetTab,
+        });
+        void handleSyncBookings(result.spreadsheetId, true, false);
       } catch (err) {
         if (!silent) {
-          setSheetError(
-            err instanceof Error ? err.message : 'Unable to sync Google Sheet.'
-          );
+          setSheetError(formatAuthErrorMessage(err, 'Unable to sync Google Sheet.'));
         }
       } finally {
         if (!silent) setIsSyncing(false);
       }
     },
-    [googleUserEmail, spreadsheetUrlInput, connectedTab]
+    [
+      googleUserEmail,
+      spreadsheetUrlInput,
+      connectedTab,
+      handleSyncInterestedSheet,
+      handleSyncBookings,
+    ]
   );
+
+  // Real-time SSE listener: updates Interest Analytics, Inbound Bookings & Call History immediately
+  useEffect(() => {
+    if (!googleUserEmail) return;
+    let disposed = false;
+    let cleanup: (() => void) | null = null;
+
+    void openRealtimeEventStream((event) => {
+      if (disposed) return;
+      void fetchCallHistory();
+      const targetSheetId = event.spreadsheetId || connectedSpreadsheetId;
+
+      const isInboundEvent =
+        event.type === 'inbound_call_started' ||
+        event.type === 'booking_saved' ||
+        event.type === 'bookings_updated' ||
+        (event.type === 'call_finalized' && event.callDirection === 'inbound');
+
+      if (isInboundEvent) {
+        if (targetSheetId && getCachedSheetsAccessToken()) {
+          void handleSyncBookings(targetSheetId, true, false);
+        } else {
+          void handleRefreshServerBookings(targetSheetId || undefined);
+        }
+        return;
+      }
+
+      if (!getCachedSheetsAccessToken()) return;
+
+      if (event.type === 'call_finalized' && event.callSid && event.interested && !event.interestedSheetSynced) {
+        void recordCallInterestToSheet(event.callSid, {
+          totalCustomersInSheet: customersCountRef.current,
+        })
+          .then((res) => {
+            if (!disposed) {
+              applyInterestedSheetResult(res.interestedSheet);
+            }
+          })
+          .catch(() => {
+            if (!disposed && targetSheetId) {
+              void handleSyncInterestedSheet(targetSheetId, customersCountRef.current, true);
+            }
+          });
+      } else if (targetSheetId) {
+        void handleSyncInterestedSheet(targetSheetId, customersCountRef.current, true);
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        cleanup = fn;
+      }
+    });
+
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
+  }, [
+    googleUserEmail,
+    hasSheetsAccessToken,
+    connectedSpreadsheetId,
+    fetchCallHistory,
+    applyInterestedSheetResult,
+    handleSyncInterestedSheet,
+    handleSyncBookings,
+    handleRefreshServerBookings,
+  ]);
 
   // Automatic periodic sync while a sheet is connected (paused during active bulk batches)
   useEffect(() => {
@@ -335,15 +720,14 @@ export default function App() {
     setSheetError(null);
     try {
       await signInWithGoogleSheets({ forceAccountSelection: !googleUserEmail });
-      if (extractSpreadsheetId(spreadsheetUrlInput)) {
-        window.setTimeout(() => {
-          void handleSyncSheet();
-        }, 150);
+      const extracted = extractSpreadsheetId(spreadsheetUrlInput);
+      // If the spreadsheet was already linked (e.g. token renewal), refresh immediately;
+      // otherwise the auto-load effect will sync automatically once session state updates.
+      if (extracted && extracted === connectedSpreadsheetId) {
+        await handleSyncSheet(undefined, false);
       }
     } catch (err) {
-      setSheetError(
-        err instanceof Error ? err.message : 'Google Sign-In failed.'
-      );
+      setSheetError(formatAuthErrorMessage(err, 'Google Sign-In failed.'));
     } finally {
       setIsGoogleSigningIn(false);
     }
@@ -364,11 +748,28 @@ export default function App() {
     setLastSyncedAt(null);
     setSheetError(null);
     setCallError(null);
+    setInterestedRecords([]);
+    setInterestedSheetTab(INTERESTED_SHEET_TAB_NAME);
+    setInterestedSheetGid(null);
+    setInterestedSheetExists(false);
+    setInterestedLastSyncedAt(null);
+    setInterestError(null);
+    setBookingsSheetGid(null);
+    setBookingsSheetExists(false);
+    setBookingsError(null);
   }, []);
 
   const handleGoogleSignOut = async () => {
     await signOutGoogleSheets();
     setCallHistory([]);
+    setInboundBookings([]);
+    setTotalInboundCalls(0);
+    setConfirmedBookingsCount(0);
+    setSyncedBookingsCount(0);
+    setPendingBookingSyncCount(0);
+    setBookingsLastSyncedAt(null);
+    setInboundConfigSavedAt(null);
+    inboundConfigHydratedRef.current = false;
     handleDisconnectSheet();
   };
 
@@ -489,6 +890,39 @@ export default function App() {
           if (!suppressErrorBanner) setCallError(msg);
         }
 
+        // Always ensure completed call interests are analyzed, written to Interested Customers sheet, and synced live
+        const shouldRecordInterest =
+          !finalEntry.interestedSheetSynced &&
+          (finalEntry.status === 'Completed' ||
+            finalEntry.transcript.length > 0 ||
+            Boolean(finalEntry.interestAnalysis?.interested));
+
+        if (shouldRecordInterest) {
+          try {
+            const interestRes = await recordCallInterestToSheet(callSid, {
+              totalCustomersInSheet: customersCountRef.current,
+            });
+            setCallHistory((prev) => [
+              interestRes.historyEntry,
+              ...prev.filter((h) => h.callSid !== callSid),
+            ]);
+            applyInterestedSheetResult(interestRes.interestedSheet);
+            setInterestError(null);
+          } catch (interestErr) {
+            if (!suppressErrorBanner) {
+              setInterestError(
+                formatAuthErrorMessage(
+                  interestErr,
+                  'Could not update Interested Customers sheet after call.'
+                )
+              );
+            }
+            void handleSyncInterestedSheet(connectedSpreadsheetId, customersCountRef.current, true);
+          }
+        } else {
+          void handleSyncInterestedSheet(connectedSpreadsheetId, customersCountRef.current, true);
+        }
+
         if (!suppressAutoSync) {
           await handleSyncSheet(undefined, true);
         }
@@ -518,6 +952,9 @@ export default function App() {
       agentConfig.voiceName,
       agentConfig.systemPrompt,
       agentConfig.respectDndColumn,
+      customers.length,
+      applyInterestedSheetResult,
+      handleSyncInterestedSheet,
       handleSyncSheet,
     ]
   );
@@ -692,6 +1129,7 @@ export default function App() {
         setActiveVoiceDemo({
           callSid: res.callSid,
           ticket: res.ticket,
+          callDirection: 'outbound',
           customer,
           sheetTitle: connectedSheetTitle,
           sheetTab: connectedTab,
@@ -716,13 +1154,71 @@ export default function App() {
     ]
   );
 
+  const startInboundBookingDemo = useCallback(
+    async (callerPhone: string = '+919820012345') => {
+      setBookingsError(null);
+      setCallError(null);
+      try {
+        const res = await triggerInboundBookingDemoCall({
+          callerPhone,
+          callerName: 'Inbound Caller',
+          language: agentConfig.language,
+          voiceName: agentConfig.voiceName,
+          inboundGreeting: agentConfig.inboundGreeting,
+          inboundPrompt: agentConfig.inboundPrompt,
+          spreadsheetId: connectedSpreadsheetId || undefined,
+        });
+        setCallHistory((prev) => [
+          res.historyEntry,
+          ...prev.filter((h) => h.callSid !== res.callSid),
+        ]);
+        setActiveVoiceDemo({
+          callSid: res.callSid,
+          ticket: res.ticket,
+          callDirection: 'inbound',
+          customer: null,
+          callerName: res.historyEntry.customerName,
+          callerPhone: res.historyEntry.phone,
+          sheetTitle: connectedSheetTitle || '',
+          sheetTab: bookingsSheetTab || BOOKINGS_SHEET_TAB_NAME,
+          language: agentConfig.language,
+          voiceName: agentConfig.voiceName,
+          initialEntry: res.historyEntry,
+        });
+      } catch (err) {
+        const msg = formatAuthErrorMessage(err, 'Unable to start Inbound Booking Demo.');
+        setBookingsError(msg);
+        setCallError(msg);
+      }
+    },
+    [
+      agentConfig.language,
+      agentConfig.voiceName,
+      agentConfig.inboundGreeting,
+      agentConfig.inboundPrompt,
+      connectedSpreadsheetId,
+      connectedSheetTitle,
+      bookingsSheetTab,
+    ]
+  );
+
   const handleVoiceDemoFinished = useCallback(
-    async (finalEntry: CallHistoryEntry, customer: SheetCustomer) => {
+    async (finalEntry: CallHistoryEntry, customer: SheetCustomer | null) => {
       setActiveVoiceDemo(null);
       setCallHistory((prev) => [
         finalEntry,
         ...prev.filter((h) => h.callSid !== finalEntry.callSid),
       ]);
+
+      if (finalEntry.callDirection === 'inbound' || !customer) {
+        void fetchCallHistory();
+        if (connectedSpreadsheetId && getCachedSheetsAccessToken()) {
+          await handleSyncBookings(connectedSpreadsheetId, true, false);
+        } else {
+          await handleRefreshServerBookings(connectedSpreadsheetId || undefined);
+        }
+        return;
+      }
 
       if (connectedSpreadsheetId && connectedTab) {
         setActiveCallBanner(
@@ -751,11 +1247,51 @@ export default function App() {
             }`
           );
         }
+        // Always ensure live voice demo interests are analyzed, written to Interested Customers sheet, and synced live
+        const shouldRecordDemoInterest =
+          !finalEntry.interestedSheetSynced &&
+          (finalEntry.status === 'Completed' ||
+            finalEntry.transcript.length > 0 ||
+            Boolean(finalEntry.interestAnalysis?.interested));
+
+        if (shouldRecordDemoInterest) {
+          try {
+            const interestRes = await recordCallInterestToSheet(finalEntry.callSid, {
+              totalCustomersInSheet: customersCountRef.current,
+            });
+            setCallHistory((prev) => [
+              interestRes.historyEntry,
+              ...prev.filter((h) => h.callSid !== finalEntry.callSid),
+            ]);
+            applyInterestedSheetResult(interestRes.interestedSheet);
+            setInterestError(null);
+          } catch (interestErr) {
+            setInterestError(
+              formatAuthErrorMessage(
+                interestErr,
+                'Could not update Interested Customers sheet after voice demo.'
+              )
+            );
+            void handleSyncInterestedSheet(connectedSpreadsheetId, customersCountRef.current, true);
+          }
+        } else {
+          void handleSyncInterestedSheet(connectedSpreadsheetId, customersCountRef.current, true);
+        }
+
         await handleSyncSheet(undefined, true);
         setActiveCallBanner(null);
       }
     },
-    [connectedSpreadsheetId, connectedTab, handleSyncSheet]
+    [
+      connectedSpreadsheetId,
+      connectedTab,
+      fetchCallHistory,
+      applyInterestedSheetResult,
+      handleSyncInterestedSheet,
+      handleSyncBookings,
+      handleRefreshServerBookings,
+      handleSyncSheet,
+    ]
   );
 
   const handleResetStuckStatus = useCallback(
@@ -835,6 +1371,12 @@ export default function App() {
       language: agentConfig.language,
       voiceName: agentConfig.voiceName,
       onConfirm: async (_channel, selectedBulkMode) => {
+        // Ensure a fresh Google Sheets OAuth token ONCE inside the click gesture before
+        // launching simultaneous workers so parallel calls never collide on auth popups.
+        const token = await ensureSheetsAccessToken({ interactive: true });
+        if (!token) {
+          throw new Error('Google Sheets authorization is required before calling members.');
+        }
         void runGroupCallingBatch(eligibleCustomers, {
           groupLabel: options.groupLabel,
           dispatchMode: selectedBulkMode ?? 'simultaneous',
@@ -872,9 +1414,13 @@ export default function App() {
             const badgeCount =
               item.id === 'customers'
                 ? customers.length
-                : item.id === 'history'
-                  ? callHistory.length
-                  : null;
+                : item.id === 'bookings'
+                  ? inboundBookings.length
+                  : item.id === 'analytics'
+                    ? interestedAnalytics.uniqueInterestedCustomers
+                    : item.id === 'history'
+                      ? callHistory.length
+                      : null;
             return (
               <button
                 key={item.id}
@@ -1069,6 +1615,68 @@ export default function App() {
               onStartBulkCalling={handleRequestBulkCalling}
               onStopBulkCalling={handleStopBulkCalling}
               onResetStuckStatus={(customer) => void handleResetStuckStatus(customer)}
+              onDismissSheetError={() => setSheetError(null)}
+              onDismissCallError={() => setCallError(null)}
+              interestAnalytics={interestedAnalytics}
+              onOpenInterestAnalytics={() => setActiveTab('analytics')}
+              inboundSummary={{
+                totalInboundCalls,
+                confirmedBookings: confirmedBookingsCount,
+                pendingSyncCount: pendingBookingSyncCount,
+                recentBookings: inboundBookings,
+              }}
+              onOpenBookings={() => setActiveTab('bookings')}
+              onStartInboundDemo={() => void startInboundBookingDemo()}
+            />
+          )}
+
+          {activeTab === 'bookings' && (
+            <BookingsView
+              bookings={inboundBookings}
+              totalInboundCalls={totalInboundCalls}
+              confirmedBookings={confirmedBookingsCount}
+              syncedToSheetCount={syncedBookingsCount}
+              pendingSyncCount={pendingBookingSyncCount}
+              connectedSpreadsheetId={connectedSpreadsheetId}
+              connectedSheetTitle={connectedSheetTitle}
+              bookingsSheetTab={bookingsSheetTab}
+              bookingsSheetGid={bookingsSheetGid}
+              bookingsSheetExists={bookingsSheetExists}
+              lastSyncedAt={bookingsLastSyncedAt}
+              isSyncing={isSyncingBookings}
+              isGoogleAuthed={Boolean(googleUserEmail)}
+              geminiConfigured={Boolean(capabilities?.geminiConfigured)}
+              exotelCallerId={capabilities?.exotel.callerId || ''}
+              error={bookingsError}
+              onSyncBookings={(ensureTab) =>
+                handleSyncBookings(undefined, false, Boolean(ensureTab))
+              }
+              onStartInboundDemo={() => void startInboundBookingDemo()}
+              onDismissError={() => setBookingsError(null)}
+            />
+          )}
+
+          {activeTab === 'analytics' && (
+            <InterestAnalyticsView
+              connectedSpreadsheetId={connectedSpreadsheetId}
+              connectedSheetTitle={connectedSheetTitle}
+              interestedSheetTab={interestedSheetTab}
+              interestedSheetGid={interestedSheetGid}
+              interestedSheetExists={interestedSheetExists}
+              records={interestedRecords}
+              analytics={interestedAnalytics}
+              lastSyncedAt={interestedLastSyncedAt}
+              isSyncing={isSyncingInterests}
+              isGoogleAuthed={Boolean(googleUserEmail)}
+              error={interestError}
+              onRefresh={() =>
+                handleSyncInterestedSheet(undefined, customersCountRef.current, false, {
+                  analyzePastCalls: true,
+                })
+              }
+              onEnsureSheet={handleEnsureInterestedSheet}
+              onGoToCustomers={() => setActiveTab('customers')}
+              onDismissError={() => setInterestError(null)}
             />
           )}
 
@@ -1085,7 +1693,16 @@ export default function App() {
               config={agentConfig}
               capabilities={capabilities}
               isGoogleAuthed={Boolean(googleUserEmail)}
+              customers={customers}
+              isSavingInboundConfig={isSavingInboundConfig}
+              inboundConfigSavedAt={inboundConfigSavedAt}
               onUpdateConfig={handleUpdateAgentConfig}
+              onStartOutboundDemo={(customer) => {
+                const isRetry =
+                  customer.status !== 'Pending' && customer.status !== 'Calling';
+                handleRequestSingleCall(customer, isRetry, 'voice-demo');
+              }}
+              onStartInboundDemo={(callerPhone) => void startInboundBookingDemo(callerPhone)}
             />
           )}
 

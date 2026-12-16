@@ -9,6 +9,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import {
   GoogleGenAI,
   Modality,
+  ThinkingLevel,
   Type,
 } from '@google/genai';
 import type {
@@ -18,6 +19,7 @@ import type {
 import {
   buildExotelFlowUrl,
   cleanEnvValue,
+  detectExotelCallMode,
   ExotelPcmChunker,
   explainExotelError,
   extractExotelStartMetadata,
@@ -56,11 +58,40 @@ import {
   sanitizeSheetCellValue,
   validateCustomerCallEligibility,
 } from './src/utils/sheetSchema.ts';
+import {
+  buildInterestedRowMatchKey,
+  computeEquipmentInterestAnalytics,
+  INTERESTED_SHEET_HEADERS,
+  INTERESTED_SHEET_TAB_NAME,
+  normalizeEquipmentList,
+  parseInterestedSheetValues,
+  sanitizeCallInterestAnalysis,
+  selectBackfillablePrimarySheetCustomers,
+} from './src/utils/interestAnalytics.ts';
+import {
+  BOOKINGS_SHEET_HEADERS,
+  BOOKINGS_SHEET_TAB_NAME,
+  buildBookingMatchKey,
+  getDefaultInboundGreetingForLanguage,
+  getDefaultInboundPromptForLanguage,
+  mergeServerAndSheetBookings,
+  normalizeBookingStatus,
+  parseBookingsSheetValues,
+  sanitizeInboundBookingPayload,
+} from './src/utils/inboundBookings.ts';
 import type {
+  BookingStatus,
+  BookingsSheetSyncResult,
+  CallDirection,
   CallHistoryEntry,
+  CallInterestAnalysis,
   CallStatus,
   CallTranscriptTurn,
   ConversationLanguage,
+  InboundBookingDetails,
+  InboundBookingRecord,
+  InterestedSheetSyncResult,
+  SheetCustomer,
 } from './src/types/calling.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -129,6 +160,43 @@ const END_CALL_TOOL: FunctionDeclaration = {
   },
 };
 
+const SAVE_INBOUND_BOOKING_TOOL: FunctionDeclaration = {
+  name: 'save_inbound_booking',
+  description:
+    'Saves a confirmed customer equipment or service booking during an inbound call. Invoke this tool as soon as the caller confirms their name, equipment/service item, quantity/details, and preferred date & time. After saving, speak a warm, clear confirmation of the booking details before closing the call.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      customer_name: {
+        type: Type.STRING,
+        description: 'Full name of the calling customer.',
+      },
+      equipment_item: {
+        type: Type.STRING,
+        description: 'Equipment, product, or service the customer wants to book.',
+      },
+      details_or_quantity: {
+        type: Type.STRING,
+        description: 'Quantity, model, specifications, rental/purchase notes, or special requirements.',
+      },
+      preferred_date_time: {
+        type: Type.STRING,
+        description: 'Preferred booking, delivery, demo, or callback date and time.',
+      },
+      booking_status: {
+        type: Type.STRING,
+        enum: ['Confirmed', 'Pending Confirmation', 'Callback Scheduled'],
+        description: 'Booking status once details are confirmed with the caller.',
+      },
+      call_summary: {
+        type: Type.STRING,
+        description: 'Brief 1-sentence English summary of the booking request.',
+      },
+    },
+    required: ['customer_name', 'equipment_item', 'preferred_date_time'],
+  },
+};
+
 interface VerifiedGoogleUser {
   sub: string;
   email?: string;
@@ -139,19 +207,277 @@ interface InternalCallRecord extends CallHistoryEntry {
   webhookToken: string;
   spreadsheetId: string;
   sheetTab: string;
+  email: string;
+  location: string;
   subdomain: string;
+  callDirection: CallDirection;
   exotelAuthHeader?: string;
+  googleAccessToken?: string;
   systemPrompt: string;
+  inboundGreeting?: string;
   terminal: boolean;
   streamConnected: boolean;
+  streamActive?: boolean;
   startedAtMs: number;
   lastPolledExotelAt: number;
+  interestedSheetSynced: boolean;
+  interestAnalysis: CallInterestAnalysis | null;
+  bookingDetails: InboundBookingDetails | null;
+  bookingSheetSynced: boolean;
+  summaryFallback?: boolean;
+  finalizingPromise?: Promise<void> | null;
 }
 
+interface PersistedInboundConfig {
+  language: ConversationLanguage;
+  voiceName: string;
+  inboundGreeting: string;
+  inboundPrompt: string;
+  updatedAt: string;
+}
+
+interface StoredInboundBooking extends InboundBookingRecord {
+  syncedSpreadsheetIds: string[];
+}
+
+const DATA_DIR = path.resolve(__dirname, '.vaanidial-data');
+const INBOUND_STORE_PATH = path.join(DATA_DIR, 'inbound-store.json');
+
+let inboundAgentConfig: PersistedInboundConfig = {
+  language: 'Hinglish',
+  voiceName: 'Kore',
+  inboundGreeting: getDefaultInboundGreetingForLanguage('Hinglish'),
+  inboundPrompt: getDefaultInboundPromptForLanguage('Hinglish'),
+  updatedAt: new Date().toISOString(),
+};
+
 const callRecords = new Map<string, InternalCallRecord>();
+const inboundBookingsById = new Map<string, StoredInboundBooking>();
 const activeCallBySheetRow = new Map<string, string>(); // `${spreadsheetId}:${sheetTab}:${rowNumber}` -> callSid
 const verifiedTokenCache = new Map<string, { user: VerifiedGoogleUser; expiresAt: number }>();
 const pendingVoiceDemoTickets = new Map<string, { callSid: string; expiresAt: number }>();
+const pendingSseTickets = new Map<string, { ownerSub: string; expiresAt: number }>();
+const sseClientsByOwner = new Map<string, Set<express.Response>>();
+
+function loadInboundStore(): void {
+  try {
+    if (!fs.existsSync(INBOUND_STORE_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(INBOUND_STORE_PATH, 'utf8')) as {
+      config?: Partial<PersistedInboundConfig>;
+      bookings?: StoredInboundBooking[];
+      inboundCalls?: CallHistoryEntry[];
+    };
+
+    if (raw.config && typeof raw.config === 'object') {
+      const lang: ConversationLanguage =
+        raw.config.language === 'Hindi' ||
+        raw.config.language === 'English' ||
+        raw.config.language === 'Hinglish'
+          ? raw.config.language
+          : 'Hinglish';
+      const voice =
+        typeof raw.config.voiceName === 'string' &&
+        (ALLOWED_VOICE_NAMES as readonly string[]).includes(raw.config.voiceName)
+          ? raw.config.voiceName
+          : 'Kore';
+      inboundAgentConfig = {
+        language: lang,
+        voiceName: voice,
+        inboundGreeting:
+          typeof raw.config.inboundGreeting === 'string' && raw.config.inboundGreeting.trim()
+            ? raw.config.inboundGreeting.trim().slice(0, 600)
+            : getDefaultInboundGreetingForLanguage(lang),
+        inboundPrompt:
+          typeof raw.config.inboundPrompt === 'string' && raw.config.inboundPrompt.trim()
+            ? raw.config.inboundPrompt.trim().slice(0, 4000)
+            : getDefaultInboundPromptForLanguage(lang),
+        updatedAt:
+          typeof raw.config.updatedAt === 'string' ? raw.config.updatedAt : new Date().toISOString(),
+      };
+    }
+
+    if (Array.isArray(raw.bookings)) {
+      for (const b of raw.bookings) {
+        if (!b || typeof b.id !== 'string' || !b.id.trim()) continue;
+        inboundBookingsById.set(b.id, {
+          ...b,
+          syncedSpreadsheetIds: Array.isArray(b.syncedSpreadsheetIds) ? b.syncedSpreadsheetIds : [],
+        });
+      }
+    }
+
+    if (Array.isArray(raw.inboundCalls)) {
+      for (const entry of raw.inboundCalls) {
+        if (!entry || typeof entry.callSid !== 'string' || !entry.callSid.trim()) continue;
+        if (callRecords.has(entry.callSid)) continue;
+        const parsedStart = Date.parse(entry.startedAt);
+        callRecords.set(entry.callSid, {
+          ...entry,
+          ownerSub: 'inbound-persisted',
+          webhookToken: crypto.randomBytes(16).toString('hex'),
+          spreadsheetId: '',
+          sheetTab: '',
+          email: '',
+          location: '',
+          subdomain: 'exotel-inbound',
+          callDirection: 'inbound',
+          systemPrompt: inboundAgentConfig.inboundPrompt,
+          inboundGreeting: inboundAgentConfig.inboundGreeting,
+          terminal: true,
+          streamConnected: true,
+          streamActive: false,
+          startedAtMs: Number.isFinite(parsedStart) ? parsedStart : Date.now(),
+          lastPolledExotelAt: Date.now(),
+          interestedSheetSynced: Boolean(entry.interestedSheetSynced),
+          interestAnalysis: entry.interestAnalysis ?? null,
+          bookingDetails: entry.bookingDetails ?? null,
+          bookingSheetSynced: Boolean(entry.bookingSheetSynced),
+        });
+      }
+    }
+  } catch (err) {
+    console.warn(
+      `[Inbound Store] Could not load persisted inbound store (starting clean): ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+}
+
+function saveInboundStore(): void {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const persistedInboundCalls = Array.from(callRecords.values())
+      .filter((r) => r.callDirection === 'inbound')
+      .sort((a, b) => b.startedAtMs - a.startedAtMs)
+      .slice(0, 200)
+      .map(toPublicHistoryEntry);
+
+    const payload = {
+      config: inboundAgentConfig,
+      bookings: Array.from(inboundBookingsById.values()).slice(0, 500),
+      inboundCalls: persistedInboundCalls,
+    };
+    const tmpPath = `${INBOUND_STORE_PATH}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
+    fs.renameSync(tmpPath, INBOUND_STORE_PATH);
+  } catch (err) {
+    console.warn(
+      `[Inbound Store] Could not persist inbound store: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+}
+
+function broadcastOwnerEvent(
+  ownerSub: string,
+  eventName: string,
+  payload: Record<string, unknown>
+): void {
+  const clients = sseClientsByOwner.get(ownerSub);
+  if (!clients || clients.size === 0) return;
+  const serialized = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+  for (const clientRes of clients) {
+    try {
+      clientRes.write(serialized);
+    } catch {
+      clients.delete(clientRes);
+    }
+  }
+}
+
+function broadcastAllOwnersEvent(
+  eventName: string,
+  payload: Record<string, unknown>
+): void {
+  for (const ownerSub of sseClientsByOwner.keys()) {
+    broadcastOwnerEvent(ownerSub, eventName, payload);
+  }
+}
+
+function getInboundCallCount(): number {
+  return Array.from(callRecords.values()).filter((r) => r.callDirection === 'inbound').length;
+}
+
+function recordOrUpdateInboundBooking(params: {
+  record: InternalCallRecord;
+  details: InboundBookingDetails;
+  callSummary?: string;
+}): StoredInboundBooking {
+  const { record, details } = params;
+  const bookingId = `booking_${record.callSid}`;
+  const existing = inboundBookingsById.get(bookingId);
+  const nowIst = existing?.timestamp || record.startedAt || formatIstTimestamp();
+  const resolvedName =
+    details.customerName && details.customerName !== 'Inbound Caller'
+      ? details.customerName
+      : record.customerName && record.customerName !== 'Inbound Caller'
+        ? record.customerName
+        : 'Inbound Caller';
+
+  const summary = (
+    params.callSummary ||
+    details.notes ||
+    record.summary ||
+    existing?.summary ||
+    `Inbound booking for ${details.equipmentItem}${details.preferredDateTime ? ` (${details.preferredDateTime})` : ''}.`
+  )
+    .trim()
+    .slice(0, 1200);
+
+  const normalizedDetails: InboundBookingDetails = {
+    bookingId: details.bookingId || bookingId,
+    customerName: resolvedName,
+    phone: details.phone || record.phone,
+    equipmentItem: details.equipmentItem,
+    detailsQuantity: details.detailsQuantity,
+    preferredDateTime: details.preferredDateTime,
+    bookingStatus: normalizeBookingStatus(details.bookingStatus),
+    notes: summary,
+    createdAt: details.createdAt || existing?.timestamp || new Date().toISOString(),
+  };
+
+  record.bookingDetails = normalizedDetails;
+  if (resolvedName && resolvedName !== 'Inbound Caller') {
+    record.customerName = resolvedName;
+  }
+
+  const stored: StoredInboundBooking = {
+    id: bookingId,
+    callSid: record.callSid,
+    timestamp: nowIst,
+    customerName: normalizedDetails.customerName,
+    phone: record.phone,
+    equipmentItem: normalizedDetails.equipmentItem,
+    detailsQuantity: normalizedDetails.detailsQuantity,
+    preferredDateTime: normalizedDetails.preferredDateTime,
+    bookingStatus: normalizedDetails.bookingStatus,
+    summary,
+    sheetSynced: existing ? existing.sheetSynced : false,
+    sheetRowNumber: existing?.sheetRowNumber ?? null,
+    source: 'server',
+    syncedSpreadsheetIds: existing?.syncedSpreadsheetIds ?? [],
+  };
+
+  inboundBookingsById.set(bookingId, stored);
+  saveInboundStore();
+
+  broadcastAllOwnersEvent('booking_saved', {
+    bookingId: stored.id,
+    callSid: record.callSid,
+    customerName: stored.customerName,
+    equipmentItem: stored.equipmentItem,
+    bookingStatus: stored.bookingStatus,
+    at: new Date().toISOString(),
+  });
+
+  console.log(
+    `[Inbound Booking] Saved bookingId=${stored.id} customer="${stored.customerName}" phone=${stored.phone} item="${stored.equipmentItem}" slot="${stored.preferredDateTime}" status=${stored.bookingStatus}`
+  );
+
+  return stored;
+}
 
 interface VoicebotTraceEvent {
   at: string;
@@ -770,9 +1096,593 @@ async function writeCustomerStatusToSheet(params: {
   return { updatedColumns };
 }
 
+async function ensureInterestedSheetTab(
+  spreadsheetId: string,
+  accessToken: string,
+  desiredTabName: string = INTERESTED_SHEET_TAB_NAME
+): Promise<{ spreadsheetTitle: string; sheetTab: string; sheetGid: number | null; created: boolean }> {
+  const metaUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+    spreadsheetId
+  )}?fields=properties.title,sheets.properties(sheetId,title)`;
+
+  const meta = await fetchGoogleSheetsJson<{
+    properties?: { title?: string };
+    sheets?: Array<{ properties?: { sheetId?: number; title?: string } }>;
+  }>(metaUrl, accessToken);
+
+  const spreadsheetTitle = meta.properties?.title || 'Untitled Google Sheet';
+  const existingSheet = (meta.sheets ?? []).find(
+    (s) => (s.properties?.title || '').trim().toLowerCase() === desiredTabName.toLowerCase()
+  );
+
+  let sheetTab = existingSheet?.properties?.title || desiredTabName;
+  let sheetGid: number | null =
+    typeof existingSheet?.properties?.sheetId === 'number'
+      ? existingSheet.properties.sheetId
+      : null;
+  let created = false;
+
+  if (!existingSheet) {
+    const addRes = await fetchGoogleSheetsJson<{
+      replies?: Array<{ addSheet?: { properties?: { sheetId?: number; title?: string } } }>;
+    }>(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        spreadsheetId
+      )}:batchUpdate`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          requests: [
+            {
+              addSheet: {
+                properties: {
+                  title: desiredTabName,
+                  gridProperties: { frozenRowCount: 1 },
+                },
+              },
+            },
+          ],
+        }),
+      }
+    );
+    const addedProps = addRes.replies?.[0]?.addSheet?.properties;
+    sheetTab = addedProps?.title || desiredTabName;
+    sheetGid = typeof addedProps?.sheetId === 'number' ? addedProps.sheetId : null;
+    created = true;
+  }
+
+  // Ensure row 1 headers exist
+  const headerRange = encodeURIComponent(`${escapeSheetTab(sheetTab)}!A1:L1`);
+  const headerData = await fetchGoogleSheetsJson<{ values?: string[][] }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+      spreadsheetId
+    )}/values/${headerRange}`,
+    accessToken
+  );
+  const existingHeaders = (headerData.values?.[0] ?? []).map((h) => String(h ?? '').trim());
+  if (existingHeaders.filter(Boolean).length === 0) {
+    await fetchGoogleSheetsJson(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        spreadsheetId
+      )}/values/${headerRange}?valueInputOption=RAW`,
+      accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          range: `${escapeSheetTab(sheetTab)}!A1:L1`,
+          majorDimension: 'ROWS',
+          values: [[...INTERESTED_SHEET_HEADERS]],
+        }),
+      }
+    );
+  }
+
+  return { spreadsheetTitle, sheetTab, sheetGid, created };
+}
+
+async function upsertInterestedCustomerInSheet(params: {
+  spreadsheetId: string;
+  accessToken: string;
+  customerName: string;
+  phone: string;
+  email: string;
+  company: string;
+  location: string;
+  callSid: string;
+  sourceRowNumber: number;
+  timestamp: string;
+  analysis: CallInterestAnalysis;
+}): Promise<{ sheetTab: string; sheetGid: number | null; inserted: number; updated: number }> {
+  const { analysis } = params;
+  if (!analysis.interested || analysis.interests.length === 0) {
+    return { sheetTab: INTERESTED_SHEET_TAB_NAME, sheetGid: null, inserted: 0, updated: 0 };
+  }
+
+  const ensured = await ensureInterestedSheetTab(params.spreadsheetId, params.accessToken);
+  const readRange = encodeURIComponent(`${escapeSheetTab(ensured.sheetTab)}!A1:Z2000`);
+  const existingData = await fetchGoogleSheetsJson<{ values?: string[][] }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+      params.spreadsheetId
+    )}/values/${readRange}`,
+    params.accessToken
+  );
+
+  const existingRecords = parseInterestedSheetValues(existingData.values ?? []);
+  const rowIndexByKey = new Map<string, { rowNumber: number; existingEquipment: string }>();
+  for (const rec of existingRecords) {
+    const key = buildInterestedRowMatchKey({
+      phone: rec.phone,
+      callSid: rec.callSid,
+      customerName: rec.customerName,
+      category: rec.category,
+    });
+    rowIndexByKey.set(key, {
+      rowNumber: rec.sheetRowNumber,
+      existingEquipment: rec.equipment,
+    });
+  }
+
+  const rowUpdates: Array<{ range: string; values: string[][] }> = [];
+  const rowsToAppend: string[][] = [];
+
+  for (const item of analysis.interests) {
+    const matchKey = buildInterestedRowMatchKey({
+      phone: params.phone,
+      callSid: params.callSid,
+      customerName: params.customerName,
+      category: item.category,
+    });
+    const existingMatch = rowIndexByKey.get(matchKey);
+
+    const combinedEquipments = existingMatch
+      ? normalizeEquipmentList(`${existingMatch.existingEquipment}, ${item.equipment}`).join(', ')
+      : item.equipment;
+
+    const summaryText = item.notes
+      ? `${analysis.summary} (${item.notes})`.trim()
+      : analysis.summary;
+
+    const rowValues: string[] = [
+      sanitizeSheetCellValue(params.timestamp, 100),
+      sanitizeSheetCellValue(params.customerName || 'Unnamed Customer', 160),
+      sanitizeSheetCellValue(params.phone, 40),
+      sanitizeSheetCellValue(params.email, 160),
+      sanitizeSheetCellValue(params.company, 160),
+      sanitizeSheetCellValue(params.location, 160),
+      sanitizeSheetCellValue(item.category, 120),
+      sanitizeSheetCellValue(combinedEquipments || item.category, 300),
+      sanitizeSheetCellValue(analysis.interestLevel === 'None' ? 'Medium' : analysis.interestLevel, 30),
+      sanitizeSheetCellValue(summaryText, 1200),
+      sanitizeSheetCellValue(params.callSid, 120),
+      String(params.sourceRowNumber),
+    ];
+
+    if (existingMatch) {
+      rowUpdates.push({
+        range: `${escapeSheetTab(ensured.sheetTab)}!A${existingMatch.rowNumber}:L${existingMatch.rowNumber}`,
+        values: [rowValues],
+      });
+    } else {
+      rowsToAppend.push(rowValues);
+    }
+  }
+
+  if (rowUpdates.length > 0) {
+    await fetchGoogleSheetsJson(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        params.spreadsheetId
+      )}/values:batchUpdate`,
+      params.accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          valueInputOption: 'RAW',
+          data: rowUpdates,
+        }),
+      }
+    );
+  }
+
+  if (rowsToAppend.length > 0) {
+    const appendRange = encodeURIComponent(`${escapeSheetTab(ensured.sheetTab)}!A:L`);
+    await fetchGoogleSheetsJson(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        params.spreadsheetId
+      )}/values/${appendRange}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      params.accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          majorDimension: 'ROWS',
+          values: rowsToAppend,
+        }),
+      }
+    );
+  }
+
+  console.log(
+    `[Interested Sheet] Auto-synced "${ensured.sheetTab}" for ${params.customerName} (${params.callSid}): inserted=${rowsToAppend.length}, updated=${rowUpdates.length}`
+  );
+
+  return {
+    sheetTab: ensured.sheetTab,
+    sheetGid: ensured.sheetGid,
+    inserted: rowsToAppend.length,
+    updated: rowUpdates.length,
+  };
+}
+
+async function fetchInterestedSheetAnalytics(params: {
+  spreadsheetId: string;
+  accessToken: string;
+  totalCustomersInSheet?: number;
+}): Promise<InterestedSheetSyncResult> {
+  const spreadsheetId = extractSpreadsheetId(params.spreadsheetId);
+  if (!spreadsheetId) {
+    const err = new Error('Enter a valid Google Sheets URL or Spreadsheet ID.') as Error & {
+      statusCode?: number;
+    };
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const metaUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+    spreadsheetId
+  )}?fields=properties.title,sheets.properties(sheetId,title)`;
+  const meta = await fetchGoogleSheetsJson<{
+    properties?: { title?: string };
+    sheets?: Array<{ properties?: { sheetId?: number; title?: string } }>;
+  }>(metaUrl, params.accessToken);
+
+  const spreadsheetTitle = meta.properties?.title || 'Untitled Google Sheet';
+  const targetSheet = (meta.sheets ?? []).find(
+    (s) =>
+      (s.properties?.title || '').trim().toLowerCase() ===
+      INTERESTED_SHEET_TAB_NAME.toLowerCase()
+  );
+
+  if (!targetSheet || !targetSheet.properties?.title) {
+    return {
+      spreadsheetId,
+      spreadsheetTitle,
+      sheetTab: INTERESTED_SHEET_TAB_NAME,
+      sheetGid: null,
+      sheetExists: false,
+      records: [],
+      analytics: computeEquipmentInterestAnalytics([], {
+        totalCustomersInSheet: params.totalCustomersInSheet,
+      }),
+      syncedAt: new Date().toISOString(),
+    };
+  }
+
+  const sheetTab = targetSheet.properties.title;
+  const sheetGid =
+    typeof targetSheet.properties.sheetId === 'number'
+      ? targetSheet.properties.sheetId
+      : null;
+
+  const range = encodeURIComponent(`${escapeSheetTab(sheetTab)}!A1:Z2000`);
+  const data = await fetchGoogleSheetsJson<{ values?: string[][] }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+      spreadsheetId
+    )}/values/${range}`,
+    params.accessToken
+  );
+
+  const records = parseInterestedSheetValues(data.values ?? []);
+  const analytics = computeEquipmentInterestAnalytics(records, {
+    totalCustomersInSheet: params.totalCustomersInSheet,
+  });
+
+  return {
+    spreadsheetId,
+    spreadsheetTitle,
+    sheetTab,
+    sheetGid,
+    sheetExists: true,
+    records,
+    analytics,
+    syncedAt: new Date().toISOString(),
+  };
+}
+
+async function ensureBookingsSheetTab(
+  spreadsheetId: string,
+  accessToken: string,
+  desiredTabName: string = BOOKINGS_SHEET_TAB_NAME
+): Promise<{ spreadsheetTitle: string; sheetTab: string; sheetGid: number | null; created: boolean }> {
+  const metaUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+    spreadsheetId
+  )}?fields=properties.title,sheets.properties(sheetId,title)`;
+
+  const meta = await fetchGoogleSheetsJson<{
+    properties?: { title?: string };
+    sheets?: Array<{ properties?: { sheetId?: number; title?: string } }>;
+  }>(metaUrl, accessToken);
+
+  const spreadsheetTitle = meta.properties?.title || 'Untitled Google Sheet';
+  const existingSheet = (meta.sheets ?? []).find(
+    (s) => (s.properties?.title || '').trim().toLowerCase() === desiredTabName.toLowerCase()
+  );
+
+  let sheetTab = existingSheet?.properties?.title || desiredTabName;
+  let sheetGid: number | null =
+    typeof existingSheet?.properties?.sheetId === 'number'
+      ? existingSheet.properties.sheetId
+      : null;
+  let created = false;
+
+  if (!existingSheet) {
+    const addRes = await fetchGoogleSheetsJson<{
+      replies?: Array<{ addSheet?: { properties?: { sheetId?: number; title?: string } } }>;
+    }>(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        spreadsheetId
+      )}:batchUpdate`,
+      accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          requests: [
+            {
+              addSheet: {
+                properties: {
+                  title: desiredTabName,
+                  gridProperties: { frozenRowCount: 1 },
+                },
+              },
+            },
+          ],
+        }),
+      }
+    );
+    const addedProps = addRes.replies?.[0]?.addSheet?.properties;
+    sheetTab = addedProps?.title || desiredTabName;
+    sheetGid = typeof addedProps?.sheetId === 'number' ? addedProps.sheetId : null;
+    created = true;
+  }
+
+  const headerRange = encodeURIComponent(`${escapeSheetTab(sheetTab)}!A1:H1`);
+  const headerData = await fetchGoogleSheetsJson<{ values?: string[][] }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+      spreadsheetId
+    )}/values/${headerRange}`,
+    accessToken
+  );
+  const existingHeaders = (headerData.values?.[0] ?? []).map((h) => String(h ?? '').trim());
+  if (existingHeaders.filter(Boolean).length === 0) {
+    await fetchGoogleSheetsJson(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        spreadsheetId
+      )}/values/${headerRange}?valueInputOption=RAW`,
+      accessToken,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          range: `${escapeSheetTab(sheetTab)}!A1:H1`,
+          majorDimension: 'ROWS',
+          values: [[...BOOKINGS_SHEET_HEADERS]],
+        }),
+      }
+    );
+  }
+
+  return { spreadsheetTitle, sheetTab, sheetGid, created };
+}
+
+async function upsertBookingsInSheet(params: {
+  spreadsheetId: string;
+  accessToken: string;
+  bookings: StoredInboundBooking[];
+}): Promise<{ sheetTab: string; sheetGid: number | null; inserted: number; updated: number }> {
+  if (params.bookings.length === 0) {
+    return { sheetTab: BOOKINGS_SHEET_TAB_NAME, sheetGid: null, inserted: 0, updated: 0 };
+  }
+
+  const ensured = await ensureBookingsSheetTab(params.spreadsheetId, params.accessToken);
+  const readRange = encodeURIComponent(`${escapeSheetTab(ensured.sheetTab)}!A1:Z2000`);
+  const existingData = await fetchGoogleSheetsJson<{ values?: string[][] }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+      params.spreadsheetId
+    )}/values/${readRange}`,
+    params.accessToken
+  );
+
+  const existingRecords = parseBookingsSheetValues(existingData.values ?? []);
+  const rowNumberByKey = new Map<string, number>();
+  for (const rec of existingRecords) {
+    if (rec.sheetRowNumber) {
+      rowNumberByKey.set(buildBookingMatchKey(rec), rec.sheetRowNumber);
+    }
+  }
+
+  const rowUpdates: Array<{ range: string; values: string[][] }> = [];
+  const rowsToAppend: string[][] = [];
+
+  for (const booking of params.bookings) {
+    const key = buildBookingMatchKey(booking);
+    const existingRow = rowNumberByKey.get(key);
+    const rowValues: string[] = [
+      sanitizeSheetCellValue(booking.timestamp, 100),
+      sanitizeSheetCellValue(booking.customerName || 'Inbound Caller', 160),
+      sanitizeSheetCellValue(booking.phone, 40),
+      sanitizeSheetCellValue(booking.equipmentItem, 220),
+      sanitizeSheetCellValue(booking.detailsQuantity, 300),
+      sanitizeSheetCellValue(booking.preferredDateTime, 160),
+      sanitizeSheetCellValue(booking.bookingStatus, 60),
+      sanitizeSheetCellValue(booking.summary, 1200),
+    ];
+
+    if (existingRow) {
+      rowUpdates.push({
+        range: `${escapeSheetTab(ensured.sheetTab)}!A${existingRow}:H${existingRow}`,
+        values: [rowValues],
+      });
+    } else {
+      rowsToAppend.push(rowValues);
+    }
+  }
+
+  if (rowUpdates.length > 0) {
+    await fetchGoogleSheetsJson(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        params.spreadsheetId
+      )}/values:batchUpdate`,
+      params.accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          valueInputOption: 'RAW',
+          data: rowUpdates,
+        }),
+      }
+    );
+  }
+
+  if (rowsToAppend.length > 0) {
+    const appendRange = encodeURIComponent(`${escapeSheetTab(ensured.sheetTab)}!A:H`);
+    await fetchGoogleSheetsJson(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        params.spreadsheetId
+      )}/values/${appendRange}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      params.accessToken,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          majorDimension: 'ROWS',
+          values: rowsToAppend,
+        }),
+      }
+    );
+  }
+
+  for (const booking of params.bookings) {
+    if (!booking.syncedSpreadsheetIds.includes(params.spreadsheetId)) {
+      booking.syncedSpreadsheetIds.push(params.spreadsheetId);
+    }
+    booking.sheetSynced = true;
+    const callRec = booking.callSid ? callRecords.get(booking.callSid) : undefined;
+    if (callRec) {
+      callRec.bookingSheetSynced = true;
+    }
+  }
+  saveInboundStore();
+
+  console.log(
+    `[Bookings Sheet] Synced "${ensured.sheetTab}" (spreadsheet=${params.spreadsheetId}): inserted=${rowsToAppend.length}, updated=${rowUpdates.length}`
+  );
+
+  return {
+    sheetTab: ensured.sheetTab,
+    sheetGid: ensured.sheetGid,
+    inserted: rowsToAppend.length,
+    updated: rowUpdates.length,
+  };
+}
+
+async function fetchBookingsSheetSync(params: {
+  spreadsheetId: string;
+  accessToken: string;
+  ensureTab?: boolean;
+}): Promise<BookingsSheetSyncResult> {
+  const spreadsheetId = extractSpreadsheetId(params.spreadsheetId);
+  if (!spreadsheetId) {
+    const err = new Error('Enter a valid Google Sheets URL or Spreadsheet ID.') as Error & {
+      statusCode?: number;
+    };
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const allServerBookings = Array.from(inboundBookingsById.values());
+  const unsyncedForSheet = allServerBookings.filter(
+    (b) => !b.syncedSpreadsheetIds.includes(spreadsheetId)
+  );
+
+  let syncedNewCount = 0;
+  if (unsyncedForSheet.length > 0) {
+    const upsertRes = await upsertBookingsInSheet({
+      spreadsheetId,
+      accessToken: params.accessToken,
+      bookings: unsyncedForSheet,
+    });
+    syncedNewCount = upsertRes.inserted + upsertRes.updated;
+  } else if (params.ensureTab) {
+    await ensureBookingsSheetTab(spreadsheetId, params.accessToken);
+  }
+
+  const metaUrl = `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+    spreadsheetId
+  )}?fields=properties.title,sheets.properties(sheetId,title)`;
+  const meta = await fetchGoogleSheetsJson<{
+    properties?: { title?: string };
+    sheets?: Array<{ properties?: { sheetId?: number; title?: string } }>;
+  }>(metaUrl, params.accessToken);
+
+  const spreadsheetTitle = meta.properties?.title || 'Untitled Google Sheet';
+  const targetSheet = (meta.sheets ?? []).find(
+    (s) =>
+      (s.properties?.title || '').trim().toLowerCase() ===
+      BOOKINGS_SHEET_TAB_NAME.toLowerCase()
+  );
+
+  let sheetBookings: InboundBookingRecord[] = [];
+  let sheetTab = BOOKINGS_SHEET_TAB_NAME;
+  let sheetGid: number | null = null;
+  let sheetExists = false;
+
+  if (targetSheet && targetSheet.properties?.title) {
+    sheetExists = true;
+    sheetTab = targetSheet.properties.title;
+    sheetGid =
+      typeof targetSheet.properties.sheetId === 'number'
+        ? targetSheet.properties.sheetId
+        : null;
+    const range = encodeURIComponent(`${escapeSheetTab(sheetTab)}!A1:Z2000`);
+    const data = await fetchGoogleSheetsJson<{ values?: string[][] }>(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
+        spreadsheetId
+      )}/values/${range}`,
+      params.accessToken
+    );
+    sheetBookings = parseBookingsSheetValues(data.values ?? []);
+  }
+
+  const serverPublicBookings: InboundBookingRecord[] = Array.from(inboundBookingsById.values()).map(
+    ({ syncedSpreadsheetIds, ...rest }) => ({
+      ...rest,
+      sheetSynced: syncedSpreadsheetIds.includes(spreadsheetId),
+    })
+  );
+
+  const merged = mergeServerAndSheetBookings(serverPublicBookings, sheetBookings);
+  const confirmedBookings = merged.filter((b) => b.bookingStatus === 'Confirmed').length;
+  const syncedToSheetCount = merged.filter((b) => b.sheetSynced).length;
+  const pendingSyncCount = merged.filter((b) => !b.sheetSynced).length;
+
+  return {
+    spreadsheetId,
+    spreadsheetTitle,
+    sheetTab,
+    sheetGid,
+    sheetExists,
+    bookings: merged,
+    totalInboundCalls: Math.max(getInboundCallCount(), merged.length),
+    confirmedBookings,
+    syncedToSheetCount,
+    pendingSyncCount,
+    syncedNewCount,
+    syncedAt: new Date().toISOString(),
+  };
+}
+
 async function summarizeCallTranscript(record: InternalCallRecord): Promise<{
   status: CallStatus;
   summary: string;
+  interestAnalysis: CallInterestAnalysis;
+  usedFallback?: boolean;
 }> {
   if (record.transcript.length === 0) {
     const defaultNotes: Record<CallStatus, string> = {
@@ -783,27 +1693,166 @@ async function summarizeCallTranscript(record: InternalCallRecord): Promise<{
       Busy: 'Customer line was busy or declined the call.',
       Failed: record.error || 'Outbound call failed on telephony network.',
     };
+    const summary = defaultNotes[record.status] || 'Call finished.';
     return {
       status: record.status,
-      summary: defaultNotes[record.status] || 'Call finished.',
+      summary,
+      interestAnalysis: {
+        interested: false,
+        interestLevel: 'None',
+        interests: [],
+        summary,
+      },
     };
   }
 
   if (!process.env.GEMINI_API_KEY) {
+    const summary = `Conversation recorded (${record.transcript.length} turns).`;
     return {
       status: record.status === 'Calling' ? 'Completed' : record.status,
-      summary: `Conversation recorded (${record.transcript.length} turns).`,
+      summary,
+      interestAnalysis: {
+        interested: false,
+        interestLevel: 'None',
+        interests: [],
+        summary,
+      },
+      usedFallback: true,
     };
   }
 
-  try {
-    const transcriptText = record.transcript
-      .map((t) => `${t.speaker === 'agent' ? 'AI Agent' : 'Customer'}: ${t.text}`)
-      .join('\n');
+  const transcriptText = record.transcript
+    .map((t) => `${t.speaker === 'agent' ? 'AI Agent' : 'Customer'}: ${t.text}`)
+    .join('\n');
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: `Summarize this outbound phone call in 1-2 clear English sentences and classify its final status.
+  if (record.callDirection === 'inbound') {
+    const inboundPrompt = `Analyze this inbound customer booking phone call (which may be in English, Hindi, or Hinglish) and extract:
+1. Final call status ("Completed", "No Answer", "Busy", "Failed").
+2. Concise 1-2 sentence English summary of what the caller requested and whether a booking was confirmed.
+3. Structured booking details if the caller provided an equipment/service booking or callback request.
+
+Caller Phone: ${record.phone}
+Caller Name (if known): ${record.customerName}
+Language: ${record.language}
+Existing Saved Booking Tool Payload: ${record.bookingDetails ? JSON.stringify(record.bookingDetails) : 'None'}
+
+Transcript:
+${transcriptText}
+
+Rules:
+- Set bookingCaptured = true if the caller asked to book equipment/service or schedule an order/demo/callback, OR if an existing saved booking payload is already present.
+- Extract customerName, equipmentItem, detailsOrQuantity, preferredDateTime, and bookingStatus ("Confirmed" if caller confirmed details, "Callback Scheduled" if they asked for a callback, "Pending Confirmation" if partial details were shared before hangup).`;
+
+    const inboundSchema = {
+      type: Type.OBJECT,
+      properties: {
+        status: {
+          type: Type.STRING,
+          enum: ['Completed', 'No Answer', 'Busy', 'Failed'],
+        },
+        summary: { type: Type.STRING },
+        bookingCaptured: { type: Type.BOOLEAN },
+        customerName: { type: Type.STRING },
+        equipmentItem: { type: Type.STRING },
+        detailsOrQuantity: { type: Type.STRING },
+        preferredDateTime: { type: Type.STRING },
+        bookingStatus: {
+          type: Type.STRING,
+          enum: ['Confirmed', 'Pending Confirmation', 'Callback Scheduled'],
+        },
+      },
+      required: ['status', 'summary', 'bookingCaptured'],
+    };
+
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: inboundPrompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: inboundSchema,
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        status?: CallStatus;
+        summary?: string;
+        bookingCaptured?: boolean;
+        customerName?: string;
+        equipmentItem?: string;
+        detailsOrQuantity?: string;
+        preferredDateTime?: string;
+        bookingStatus?: BookingStatus;
+      };
+
+      const summary = (parsed.summary || '').trim() || 'Inbound call completed.';
+      if (record.bookingDetails) {
+        // Enrich already tool-saved booking with final call summary
+        recordOrUpdateInboundBooking({
+          record,
+          details: record.bookingDetails,
+          callSummary: summary,
+        });
+      } else if (parsed.bookingCaptured && parsed.equipmentItem && parsed.equipmentItem.trim()) {
+        // Fallback extraction if caller hung up before tool execution
+        const extracted = sanitizeInboundBookingPayload({
+          customerName: parsed.customerName || record.customerName,
+          phone: record.phone,
+          equipmentItem: parsed.equipmentItem,
+          detailsQuantity: parsed.detailsOrQuantity,
+          preferredDateTime: parsed.preferredDateTime,
+          bookingStatus: parsed.bookingStatus || 'Pending',
+          notes: summary,
+        });
+        if (extracted) {
+          recordOrUpdateInboundBooking({
+            record,
+            details: extracted,
+            callSummary: summary,
+          });
+        }
+      }
+
+      return {
+        status: parsed.status && CALL_STATUSES.includes(parsed.status) ? parsed.status : 'Completed',
+        summary,
+        interestAnalysis: {
+          interested: false,
+          interestLevel: 'None',
+          interests: [],
+          summary,
+        },
+        usedFallback: false,
+      };
+    } catch (err) {
+      const fallbackSummary = record.bookingDetails
+        ? `Inbound booking (${record.bookingDetails.bookingStatus}): ${record.bookingDetails.equipmentItem} for ${record.bookingDetails.customerName}${record.bookingDetails.preferredDateTime ? ` on ${record.bookingDetails.preferredDateTime}` : ''}.`
+        : `Inbound call completed (${record.transcript.length} turns).`;
+      console.warn(
+        `[Inbound Call Analysis] Fallback used for callSid=${record.callSid}: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+      return {
+        status: record.status === 'Calling' ? 'Completed' : record.status,
+        summary: fallbackSummary,
+        interestAnalysis: {
+          interested: false,
+          interestLevel: 'None',
+          interests: [],
+          summary: fallbackSummary,
+        },
+        usedFallback: true,
+      };
+    }
+  }
+
+  const prompt = `Analyze this entire outbound sales/support phone conversation (which may be in English, Hindi, or Hinglish) and extract:
+1. Final call status.
+2. Concise 1-2 sentence English summary.
+3. Whether the customer expressed genuine interest in any equipment/products/machines, and if so, categorize every specific equipment item they showed interest in.
+
 Customer: ${record.customerName} (${record.company || 'N/A'})
 Language: ${record.language}
 Telephony Status: ${record.status}
@@ -813,44 +1862,324 @@ ${transcriptText}
 
 Rules:
 - status must be one of: "Completed", "No Answer", "Busy", "Failed".
-- summary should concisely capture customer response, interest, or requested follow-up.`,
+- Set interested = true if the customer showed genuine interest — including asking for pricing, quote, brochure, demo, specs, availability, purchase, WhatsApp/email details, callback for product details, OR agreeing/saying yes ("haan", "chahiye", "details bhejo", "interested hoon", "send info") to equipment/products that the AI Agent pitched during the call.
+- If the customer explicitly declined, said not interested, wrong number, or only said busy without product interest, set interested = false, interestLevel = "None", and interests = [].
+- IMPORTANT: Whenever interested = true, ALWAYS return at least one item in "interests". Look at BOTH what the customer asked for AND what specific equipment/product the AI Agent discussed that the customer expressed interest in.
+- Group each equipment under a clean, consistent Title Case equipment category (for example: "Cardio Equipment", "Strength Equipment", "Free Weights", "Heavy Machinery", "Construction Equipment", "Medical Equipment", "Kitchen Equipment", "Solar & Power", "Agricultural Machinery", "Audio & Lighting", "Power Tools", "IT & Networking", "CCTV & Security", etc. — use the natural industry category that best fits the conversation).
+- Put the exact specific equipment name(s) in "equipment" (e.g. "Commercial Treadmill, Spin Bike", "Hydraulic Excavator", "3kW Solar Inverter").
+- Put brief requirement details (quantity, budget, timeline) in "notes" if mentioned, otherwise empty string.
+- Set interestLevel to "High" (ready to buy / wants quote or demo / gave requirements), "Medium" (curious / wants details or callback), "Low" (mild interest / future consideration), or "None" (not interested).`;
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      status: {
+        type: Type.STRING,
+        enum: ['Completed', 'No Answer', 'Busy', 'Failed'],
+      },
+      summary: { type: Type.STRING },
+      interested: { type: Type.BOOLEAN },
+      interestLevel: {
+        type: Type.STRING,
+        enum: ['High', 'Medium', 'Low', 'None'],
+      },
+      interests: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            category: { type: Type.STRING },
+            equipment: { type: Type.STRING },
+            notes: { type: Type.STRING },
+          },
+          required: ['category', 'equipment'],
+        },
+      },
+    },
+    required: ['status', 'summary', 'interested', 'interestLevel', 'interests'],
+  };
+
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema,
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        status?: CallStatus;
+        summary?: string;
+        interested?: boolean;
+        interestLevel?: string;
+        interests?: Array<{ category?: string; equipment?: string; notes?: string }>;
+      };
+
+      const summary = (parsed.summary || '').trim() || 'Call completed.';
+      const interestAnalysis = sanitizeCallInterestAnalysis({
+        interested: parsed.interested,
+        interestLevel: parsed.interestLevel,
+        interests: parsed.interests,
+        summary,
+      });
+
+      console.log(
+        `[Call Analysis] callSid=${record.callSid} interested=${interestAnalysis.interested} level=${interestAnalysis.interestLevel} categories=${interestAnalysis.interests.map((i) => `${i.category}:${i.equipment}`).join('; ') || 'none'}`
+      );
+
+      return {
+        status: parsed.status && CALL_STATUSES.includes(parsed.status) ? parsed.status : 'Completed',
+        summary,
+        interestAnalysis,
+        usedFallback: false,
+      };
+    } catch (err) {
+      lastErr = err;
+      console.warn(
+        `[Call Analysis] Attempt ${attempt + 1} failed for callSid=${record.callSid}: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+      }
+    }
+  }
+
+  const summary = `Call completed (${record.transcript.length} turns). Summary fallback: ${
+    lastErr instanceof Error ? lastErr.message : 'unavailable'
+  }`;
+  return {
+    status: record.status === 'Calling' ? 'Completed' : record.status,
+    summary,
+    interestAnalysis: {
+      interested: false,
+      interestLevel: 'None',
+      interests: [],
+      summary,
+    },
+    usedFallback: true,
+  };
+}
+
+/**
+ * Analyzes completed primary-sheet call summaries in a single fast Gemini batch call
+ * so previously completed calls (or calls finalized before a server restart) automatically
+ * populate the "Interested Customers" Google Sheet tab and dashboard percentages.
+ */
+async function backfillInterestedFromPrimarySheet(params: {
+  spreadsheetId: string;
+  primarySheetTab: string;
+  accessToken: string;
+  existingInterestedRecords: Awaited<ReturnType<typeof fetchInterestedSheetAnalytics>>['records'];
+}): Promise<number> {
+  if (!process.env.GEMINI_API_KEY || !params.primarySheetTab) return 0;
+
+  let livePrimary;
+  try {
+    livePrimary = await syncLiveGoogleSheet(
+      params.spreadsheetId,
+      params.primarySheetTab,
+      params.accessToken
+    );
+  } catch {
+    return 0;
+  }
+
+  const candidates = selectBackfillablePrimarySheetCustomers(
+    livePrimary.customers,
+    livePrimary.columnMap,
+    params.existingInterestedRecords
+  ).slice(0, 25);
+
+  if (candidates.length === 0) return 0;
+
+  const customerPayload = candidates.map((entry) => ({
+    rowNumber: entry.customer.rowNumber,
+    customerName: entry.customer.name || 'Unnamed Customer',
+    company: entry.customer.company || '',
+    summary: entry.summary,
+  }));
+
+  try {
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: `Analyze these completed outbound call summaries (English, Hindi, or Hinglish) and extract structured equipment interests ONLY for customers who expressed genuine interest in buying, pricing, quotes, demos, details, or specific equipment/products.
+
+Customers:
+${JSON.stringify(customerPayload, null, 2)}
+
+Rules:
+- Return one entry per customer rowNumber from the input list.
+- Set interested = true ONLY if the call summary indicates genuine customer interest in equipment/products/services.
+- Whenever interested = true, return at least one item in "interests" with a clean Title Case "category" (e.g., "Cardio Equipment", "Strength Equipment", "Heavy Machinery", "Solar & Power", "Medical Equipment", "Kitchen Equipment", "Construction Equipment", "CCTV & Security", etc.) and specific "equipment" name(s).
+- If the customer declined, was not interested, busy, or no product interest is mentioned, set interested = false, interestLevel = "None", and interests = [].`,
       config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
           properties: {
-            status: {
-              type: Type.STRING,
-              enum: ['Completed', 'No Answer', 'Busy', 'Failed'],
+            results: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  rowNumber: { type: Type.INTEGER },
+                  interested: { type: Type.BOOLEAN },
+                  interestLevel: {
+                    type: Type.STRING,
+                    enum: ['High', 'Medium', 'Low', 'None'],
+                  },
+                  interests: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        category: { type: Type.STRING },
+                        equipment: { type: Type.STRING },
+                        notes: { type: Type.STRING },
+                      },
+                      required: ['category', 'equipment'],
+                    },
+                  },
+                },
+                required: ['rowNumber', 'interested', 'interestLevel', 'interests'],
+              },
             },
-            summary: { type: Type.STRING },
           },
-          required: ['status', 'summary'],
+          required: ['results'],
         },
       },
     });
 
     const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-      status?: CallStatus;
-      summary?: string;
+      results?: Array<{
+        rowNumber?: number;
+        interested?: boolean;
+        interestLevel?: string;
+        interests?: Array<{ category?: string; equipment?: string; notes?: string }>;
+      }>;
     };
-    return {
-      status: parsed.status && CALL_STATUSES.includes(parsed.status) ? parsed.status : 'Completed',
-      summary: (parsed.summary || '').trim() || 'Call completed.',
-    };
+
+    const byRow = new Map<number, (typeof candidates)[number]>();
+    for (const entry of candidates) {
+      byRow.set(entry.customer.rowNumber, entry);
+    }
+
+    let syncedCount = 0;
+    for (const item of parsed.results ?? []) {
+      const rowNum = Number(item.rowNumber);
+      const entry = byRow.get(rowNum);
+      if (!entry) continue;
+      const { customer, summary, lastCalled } = entry;
+
+      const analysis = sanitizeCallInterestAnalysis({
+        interested: item.interested,
+        interestLevel: item.interestLevel,
+        interests: item.interests,
+        summary,
+      });
+
+      if (!analysis.interested || analysis.interests.length === 0) continue;
+
+      await upsertInterestedCustomerInSheet({
+        spreadsheetId: params.spreadsheetId,
+        accessToken: params.accessToken,
+        customerName: customer.name || 'Unnamed Customer',
+        phone: customer.normalizedPhone || customer.phone,
+        email: customer.email || '',
+        company: customer.company || '',
+        location: customer.location || '',
+        callSid: `sheet_row_${customer.rowNumber}`,
+        sourceRowNumber: customer.rowNumber,
+        timestamp: lastCalled || formatIstTimestamp(),
+        analysis,
+      });
+      syncedCount += 1;
+    }
+
+    if (syncedCount > 0) {
+      console.log(
+        `[Interested Sheet] Backfilled ${syncedCount} interested lead(s) from primary tab "${params.primarySheetTab}"`
+      );
+    }
+    return syncedCount;
   } catch (err) {
-    return {
-      status: record.status === 'Calling' ? 'Completed' : record.status,
-      summary: `Call completed (${record.transcript.length} turns). Summary fallback: ${
-        err instanceof Error ? err.message : 'unavailable'
-      }`,
-    };
+    console.warn(
+      `[Interested Sheet] Primary sheet backfill skipped: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+    return 0;
   }
+}
+
+/**
+ * Flushes any finalized-but-unsynced call records belonging to this user & spreadsheet
+ * into the "Interested Customers" Google Sheet tab (re-analyzing any record whose initial
+ * analysis failed or hit a fallback).
+ */
+async function flushUnsyncedCallRecordsToSheet(params: {
+  ownerSub: string;
+  spreadsheetId: string;
+  accessToken: string;
+}): Promise<number> {
+  let syncedCount = 0;
+  for (const rec of callRecords.values()) {
+    if (
+      rec.ownerSub !== params.ownerSub ||
+      rec.spreadsheetId !== params.spreadsheetId ||
+      rec.transcript.length === 0 ||
+      rec.interestedSheetSynced
+    ) {
+      continue;
+    }
+
+    if (rec.finalizingPromise) {
+      await rec.finalizingPromise;
+    }
+    if (!rec.terminal || rec.interestedSheetSynced) {
+      continue;
+    }
+
+    if (!rec.interestAnalysis || rec.summaryFallback) {
+      const analysisRes = await summarizeCallTranscript(rec);
+      rec.interestAnalysis = analysisRes.interestAnalysis;
+      rec.summary = analysisRes.summary || rec.summary;
+      rec.summaryFallback = Boolean(analysisRes.usedFallback);
+    }
+
+    if (rec.interestAnalysis?.interested && rec.interestAnalysis.interests.length > 0) {
+      await upsertInterestedCustomerInSheet({
+        spreadsheetId: params.spreadsheetId,
+        accessToken: params.accessToken,
+        customerName: rec.customerName,
+        phone: rec.phone,
+        email: rec.email,
+        company: rec.company,
+        location: rec.location,
+        callSid: rec.callSid,
+        sourceRowNumber: rec.rowNumber,
+        timestamp: rec.endedAt || formatIstTimestamp(),
+        analysis: rec.interestAnalysis,
+      });
+      rec.interestedSheetSynced = true;
+      syncedCount += 1;
+    }
+  }
+  return syncedCount;
 }
 
 function toPublicHistoryEntry(rec: InternalCallRecord): CallHistoryEntry {
   return {
     callSid: rec.callSid,
+    callDirection: rec.callDirection || 'outbound',
     rowNumber: rec.rowNumber,
     customerName: rec.customerName,
     phone: rec.phone,
@@ -864,34 +2193,150 @@ function toPublicHistoryEntry(rec: InternalCallRecord): CallHistoryEntry {
     summary: rec.summary,
     transcript: rec.transcript,
     sheetSynced: rec.sheetSynced,
+    interestedSheetSynced: rec.interestedSheetSynced,
+    interestAnalysis: rec.interestAnalysis,
+    bookingDetails: rec.bookingDetails ?? null,
+    bookingSheetSynced: rec.bookingSheetSynced,
     error: rec.error,
   };
 }
 
 async function finalizeCallRecord(rec: InternalCallRecord, finalStatus?: CallStatus): Promise<void> {
-  if (rec.terminal && rec.summary) return;
-  if (finalStatus) {
-    rec.status = finalStatus;
-  } else if (rec.status === 'Calling') {
-    rec.status = rec.transcript.length > 0 ? 'Completed' : 'No Answer';
+  if (rec.finalizingPromise) {
+    await rec.finalizingPromise;
+    return;
   }
-  rec.terminal = true;
-  rec.endedAt = rec.endedAt || formatIstTimestamp();
-  if (rec.durationSeconds <= 0) {
-    rec.durationSeconds = Math.max(0, Math.round((Date.now() - rec.startedAtMs) / 1000));
+  if (rec.terminal && rec.summary && rec.interestAnalysis !== null && !rec.summaryFallback) {
+    return;
   }
 
-  const rowKey = makeRowKey(rec.spreadsheetId, rec.sheetTab, rec.rowNumber);
-  if (activeCallBySheetRow.get(rowKey) === rec.callSid) {
-    activeCallBySheetRow.delete(rowKey);
-  }
+  const run = (async () => {
+    try {
+      if (finalStatus) {
+        rec.status = finalStatus;
+      } else if (rec.status === 'Calling') {
+        rec.status = rec.transcript.length > 0 ? 'Completed' : 'No Answer';
+      }
+      rec.endedAt = rec.endedAt || formatIstTimestamp();
+      if (rec.durationSeconds <= 0) {
+        rec.durationSeconds = Math.max(0, Math.round((Date.now() - rec.startedAtMs) / 1000));
+      }
 
-  const result = await summarizeCallTranscript(rec);
-  rec.status = result.status;
-  rec.summary = result.summary;
+      if (rec.spreadsheetId && rec.sheetTab && rec.rowNumber > 0) {
+        const rowKey = makeRowKey(rec.spreadsheetId, rec.sheetTab, rec.rowNumber);
+        if (activeCallBySheetRow.get(rowKey) === rec.callSid) {
+          activeCallBySheetRow.delete(rowKey);
+        }
+      }
+
+      const result = await summarizeCallTranscript(rec);
+      rec.status = result.status;
+      rec.summary = result.summary;
+      rec.interestAnalysis = result.interestAnalysis;
+      rec.summaryFallback = Boolean(result.usedFallback);
+
+      if (rec.callDirection === 'inbound') {
+        // Persist inbound call & any captured booking durably even when no browser dashboard is open
+        const storedBooking = inboundBookingsById.get(`booking_${rec.callSid}`);
+        if (storedBooking && rec.summary) {
+          storedBooking.summary = rec.summary;
+        }
+        saveInboundStore();
+
+        if (
+          storedBooking &&
+          rec.googleAccessToken &&
+          rec.spreadsheetId &&
+          !storedBooking.syncedSpreadsheetIds.includes(rec.spreadsheetId)
+        ) {
+          try {
+            await upsertBookingsInSheet({
+              spreadsheetId: rec.spreadsheetId,
+              accessToken: rec.googleAccessToken,
+              bookings: [storedBooking],
+            });
+            rec.bookingSheetSynced = true;
+          } catch (sheetErr) {
+            console.warn(
+              `[Bookings Sheet] Auto-write on call end deferred for ${rec.callSid}: ${
+                sheetErr instanceof Error ? sheetErr.message : String(sheetErr)
+              }`
+            );
+          }
+        }
+      } else if (
+        // Automatically create/update the "Interested Customers" Google Sheet immediately on outbound call end
+        rec.interestAnalysis.interested &&
+        rec.interestAnalysis.interests.length > 0 &&
+        rec.googleAccessToken &&
+        rec.spreadsheetId &&
+        !rec.interestedSheetSynced
+      ) {
+        try {
+          await upsertInterestedCustomerInSheet({
+            spreadsheetId: rec.spreadsheetId,
+            accessToken: rec.googleAccessToken,
+            customerName: rec.customerName,
+            phone: rec.phone,
+            email: rec.email,
+            company: rec.company,
+            location: rec.location,
+            callSid: rec.callSid,
+            sourceRowNumber: rec.rowNumber,
+            timestamp: rec.endedAt || formatIstTimestamp(),
+            analysis: rec.interestAnalysis,
+          });
+          rec.interestedSheetSynced = true;
+        } catch (sheetErr) {
+          console.warn(
+            `[Interested Sheet] Auto-write on call end deferred for ${rec.callSid}: ${
+              sheetErr instanceof Error ? sheetErr.message : String(sheetErr)
+            }`
+          );
+        }
+      }
+
+      // Mark terminal ONLY after analysis & sheet sync attempt finish so polling clients
+      // never exit early with empty summary / null interestAnalysis.
+      rec.terminal = true;
+      if (rec.callDirection === 'inbound') {
+        saveInboundStore();
+      }
+
+      // Push instant real-time update to open dashboard tabs
+      const finalizedPayload = {
+        callSid: rec.callSid,
+        callDirection: rec.callDirection,
+        spreadsheetId: rec.spreadsheetId,
+        status: rec.status,
+        interested: Boolean(rec.interestAnalysis?.interested),
+        interestedSheetSynced: rec.interestedSheetSynced,
+        bookingCaptured: Boolean(rec.bookingDetails),
+        bookingSheetSynced: rec.bookingSheetSynced,
+        categories: (rec.interestAnalysis?.interests || []).map((i) => i.category),
+        at: new Date().toISOString(),
+      };
+      if (rec.callDirection === 'inbound') {
+        broadcastAllOwnersEvent('call_finalized', finalizedPayload);
+      } else {
+        broadcastOwnerEvent(rec.ownerSub, 'call_finalized', finalizedPayload);
+      }
+    } finally {
+      // Never retain OAuth tokens in memory after call finalization
+      rec.googleAccessToken = undefined;
+      rec.finalizingPromise = null;
+    }
+  })();
+
+  rec.finalizingPromise = run;
+  await run;
 }
 
 async function pollExotelCallStatus(rec: InternalCallRecord): Promise<void> {
+  if (rec.finalizingPromise) {
+    await rec.finalizingPromise;
+    return;
+  }
   if (rec.terminal || rec.subdomain === 'voice-demo') return;
   const now = Date.now();
   if (now - rec.lastPolledExotelAt < 3000) return;
@@ -924,6 +2369,11 @@ async function pollExotelCallStatus(rec: InternalCallRecord): Promise<void> {
     rec.status = mapped;
 
     if (TERMINAL_EXOTEL_STATUSES.has(rawStatus)) {
+      // If the Exotel Voicebot media stream is still closing/flushing final transcript turns,
+      // avoid finalizing prematurely unless the call has exceeded 3.5 minutes.
+      if (rec.streamActive && Date.now() - rec.startedAtMs < 210_000) {
+        return;
+      }
       await finalizeCallRecord(rec, mapped);
     }
   } catch {
@@ -944,7 +2394,43 @@ function buildLanguageGreetingInstruction(
   return `The outbound call is connected. Greet ${customerName} warmly in natural Hinglish (Hindi + English) and briefly introduce the purpose of the call.`;
 }
 
+function buildInboundBookingSystemInstruction(params: {
+  language: ConversationLanguage;
+  inboundPrompt: string;
+  callerPhone: string;
+}): string {
+  const basePrompt =
+    params.inboundPrompt.trim() || getDefaultInboundPromptForLanguage(params.language);
+  return (
+    `${basePrompt}\n\n` +
+    `CALL MODE: INBOUND CUSTOMER BOOKING CALL.\n` +
+    `Caller Phone Number (captured automatically): ${params.callerPhone || 'Unknown'}.\n` +
+    `Default language: ${params.language}. Automatically match the caller's spoken language (Hindi, Hinglish, or English) naturally.\n` +
+    `BOOKING COLLECTION CHECKLIST (ask politely, one or two questions at a time):\n` +
+    `1. Customer Name\n` +
+    `2. Equipment or Service they want to book\n` +
+    `3. Quantity, specific model, or requirement details\n` +
+    `4. Preferred Date & Time\n\n` +
+    `TOOL RULE (MANDATORY):\n` +
+    `- Once you have the details and the customer confirms them, IMMEDIATELY call the "save_inbound_booking" tool.\n` +
+    `- After "save_inbound_booking" succeeds, clearly confirm the booked item, quantity/details, and preferred date & time in the customer's language.\n` +
+    `- Once the customer confirms they do not need anything else (or says thanks/bye), speak a brief polite goodbye and immediately call "end_call".\n\n` +
+    buildCallTerminationInstruction(params.language)
+  );
+}
+
+function buildInboundGreetingInstruction(params: {
+  language: ConversationLanguage;
+  inboundGreeting?: string;
+}): string {
+  const greetingText = (
+    params.inboundGreeting?.trim() || getDefaultInboundGreetingForLanguage(params.language)
+  ).slice(0, 500);
+  return `An inbound customer call just connected to our booking line. Greet the caller warmly right now using this opening greeting (adapted naturally in voice): "${greetingText}" Then wait for the caller to respond.`;
+}
+
 async function startServer() {
+  loadInboundStore();
   const app = express();
   app.disable('x-powered-by');
   app.use((_req, res, next) => {
@@ -1239,7 +2725,10 @@ async function startServer() {
       const status = (error as { statusCode?: number }).statusCode || 502;
       const message =
         error instanceof Error ? error.message : 'Failed to sync Google Sheet.';
-      res.status(status).json({ error: message });
+      res.status(status).json({
+        error: message,
+        ...(status === 401 ? { requiresRetryAuth: true } : {}),
+      });
     }
   });
 
@@ -1335,7 +2824,10 @@ async function startServer() {
       const code = (error as { statusCode?: number }).statusCode || 502;
       const message =
         error instanceof Error ? error.message : 'Failed to update Google Sheet status.';
-      res.status(code).json({ error: message });
+      res.status(code).json({
+        error: message,
+        ...(code === 401 ? { requiresRetryAuth: true } : {}),
+      });
     }
   });
 
@@ -1354,6 +2846,7 @@ async function startServer() {
     if (!verifiedUser) {
       res.status(401).json({
         error: 'Your Google session is invalid or expired. Please sign in with Google again.',
+        requiresRetryAuth: true,
       });
       return;
     }
@@ -1490,7 +2983,7 @@ async function startServer() {
         CallType: 'trans',
         TimeOut: '30',
         TimeLimit: '180',
-        CustomField: `row=${verifiedCustomer.rowNumber}|name=${safeCustomName || 'Customer'}|phone=${safeCustomPhone}|lang=${safeLang}|voice=${safeVoiceName}`,
+        CustomField: `row=${verifiedCustomer.rowNumber}|customerId=${sanitizeExotelCustomFieldValue(verifiedCustomer.id, 40)}|sheetId=${sanitizeExotelCustomFieldValue(spreadsheetId, 60)}|name=${safeCustomName || 'Customer'}|phone=${safeCustomPhone}|lang=${safeLang}|voice=${safeVoiceName}`,
       });
       if (appUrl) {
         params.set('StatusCallback', `${appUrl}/api/exotel/webhook?token=${webhookToken}`);
@@ -1522,6 +3015,7 @@ async function startServer() {
             const nowMs = Date.now();
             const record: InternalCallRecord = {
               callSid,
+              callDirection: 'outbound',
               ownerSub: verifiedUser.sub,
               webhookToken,
               spreadsheetId,
@@ -1529,12 +3023,15 @@ async function startServer() {
               rowNumber: verifiedCustomer.rowNumber,
               customerName: verifiedCustomer.name || 'Unnamed Customer',
               phone: verifiedCustomer.normalizedPhone,
+              email: verifiedCustomer.email || '',
               company: verifiedCustomer.company || '',
+              location: verifiedCustomer.location || '',
               language: safeLang,
               voiceName: safeVoiceName,
               systemPrompt: resolvedPrompt,
               subdomain,
               exotelAuthHeader: authCandidate.header,
+              googleAccessToken: accessToken,
               status: 'Calling',
               startedAt: formatIstTimestamp(new Date(nowMs)),
               endedAt: null,
@@ -1542,6 +3039,10 @@ async function startServer() {
               summary: '',
               transcript: [],
               sheetSynced: false,
+              interestedSheetSynced: false,
+              interestAnalysis: null,
+              bookingDetails: null,
+              bookingSheetSynced: false,
               error: null,
               terminal: false,
               streamConnected: false,
@@ -1613,6 +3114,7 @@ async function startServer() {
     const failedSid = `failed_${Date.now()}`;
     const failedRecord: InternalCallRecord = {
       callSid: failedSid,
+      callDirection: 'outbound',
       ownerSub: verifiedUser.sub,
       webhookToken,
       spreadsheetId,
@@ -1620,7 +3122,9 @@ async function startServer() {
       rowNumber: verifiedCustomer.rowNumber,
       customerName: verifiedCustomer.name || 'Unnamed Customer',
       phone: verifiedCustomer.normalizedPhone,
+      email: verifiedCustomer.email || '',
       company: verifiedCustomer.company || '',
+      location: verifiedCustomer.location || '',
       language: safeLang,
       voiceName: safeVoiceName,
       systemPrompt: resolvedPrompt,
@@ -1632,6 +3136,15 @@ async function startServer() {
       summary: lastErrorMessage,
       transcript: [],
       sheetSynced: false,
+      interestedSheetSynced: false,
+      interestAnalysis: {
+        interested: false,
+        interestLevel: 'None',
+        interests: [],
+        summary: lastErrorMessage,
+      },
+      bookingDetails: null,
+      bookingSheetSynced: false,
       error: lastErrorMessage,
       terminal: true,
       streamConnected: false,
@@ -1680,6 +3193,7 @@ async function startServer() {
     if (!verifiedUser) {
       res.status(401).json({
         error: 'Your Google session is invalid or expired. Please sign in with Google again.',
+        requiresRetryAuth: true,
       });
       return;
     }
@@ -1783,6 +3297,7 @@ async function startServer() {
 
     const record: InternalCallRecord = {
       callSid,
+      callDirection: 'outbound',
       ownerSub: verifiedUser.sub,
       webhookToken: crypto.randomBytes(24).toString('hex'),
       spreadsheetId,
@@ -1790,11 +3305,14 @@ async function startServer() {
       rowNumber: verifiedCustomer.rowNumber,
       customerName: verifiedCustomer.name || 'Unnamed Customer',
       phone: verifiedCustomer.normalizedPhone,
+      email: verifiedCustomer.email || '',
       company: verifiedCustomer.company || '',
+      location: verifiedCustomer.location || '',
       language: safeLang,
       voiceName: safeVoiceName,
       systemPrompt: resolvedPrompt,
       subdomain: 'voice-demo',
+      googleAccessToken: accessToken,
       status: 'Calling',
       startedAt: formatIstTimestamp(new Date(nowMs)),
       endedAt: null,
@@ -1802,6 +3320,10 @@ async function startServer() {
       summary: '',
       transcript: [],
       sheetSynced: false,
+      interestedSheetSynced: false,
+      interestAnalysis: null,
+      bookingDetails: null,
+      bookingSheetSynced: false,
       error: null,
       terminal: false,
       streamConnected: false,
@@ -1834,6 +3356,254 @@ async function startServer() {
     });
   });
 
+  // Live Interactive Browser Inbound Booking Demo (no spreadsheet required; auto-syncs Bookings tab if linked)
+  app.post('/api/calls/inbound-demo', async (req, res) => {
+    const accessToken = extractBearerToken(req);
+    const verifiedUser = accessToken ? await verifyGoogleAccessToken(accessToken) : null;
+    if (!accessToken || !verifiedUser) {
+      res.status(401).json({
+        error: 'Google sign-in is required to test Inbound Booking Demo.',
+        requiresRetryAuth: true,
+      });
+      return;
+    }
+
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(503).json({
+        error: 'GEMINI_API_KEY is not configured on the server for live voice sessions.',
+      });
+      return;
+    }
+
+    const {
+      callerPhone = '+919820012345',
+      callerName = 'Inbound Caller',
+      language = inboundAgentConfig.language,
+      voiceName = inboundAgentConfig.voiceName,
+      inboundGreeting,
+      inboundPrompt,
+      spreadsheetId: rawSpreadsheetId = '',
+    } = req.body ?? {};
+
+    const safeLang: ConversationLanguage =
+      language === 'Hindi' || language === 'English' || language === 'Hinglish'
+        ? language
+        : inboundAgentConfig.language;
+    const safeVoiceName =
+      typeof voiceName === 'string' &&
+      (ALLOWED_VOICE_NAMES as readonly string[]).includes(voiceName)
+        ? voiceName
+        : inboundAgentConfig.voiceName;
+    const resolvedGreeting =
+      typeof inboundGreeting === 'string' && inboundGreeting.trim()
+        ? inboundGreeting.trim().slice(0, 600)
+        : inboundAgentConfig.inboundGreeting || getDefaultInboundGreetingForLanguage(safeLang);
+    const resolvedPrompt =
+      typeof inboundPrompt === 'string' && inboundPrompt.trim()
+        ? inboundPrompt.trim().slice(0, 4000)
+        : inboundAgentConfig.inboundPrompt || getDefaultInboundPromptForLanguage(safeLang);
+
+    const parsedPhone = normalizeIndianPhone(String(callerPhone || '+919820012345'));
+    const resolvedPhone = parsedPhone.valid
+      ? parsedPhone.normalized
+      : String(callerPhone || '+919820012345').trim().slice(0, 24) || '+919820012345';
+    const resolvedName = String(callerName || 'Inbound Caller').trim().slice(0, 80) || 'Inbound Caller';
+    const spreadsheetId = rawSpreadsheetId ? extractSpreadsheetId(String(rawSpreadsheetId)) || '' : '';
+
+    const nowMs = Date.now();
+    const callSid = `inbound_demo_${nowMs}_${crypto.randomBytes(4).toString('hex')}`;
+    const ticket = crypto.randomBytes(24).toString('hex');
+
+    const record: InternalCallRecord = {
+      callSid,
+      callDirection: 'inbound',
+      ownerSub: verifiedUser.sub,
+      webhookToken: crypto.randomBytes(24).toString('hex'),
+      spreadsheetId,
+      sheetTab: BOOKINGS_SHEET_TAB_NAME,
+      rowNumber: 0,
+      customerName: resolvedName,
+      phone: resolvedPhone,
+      email: '',
+      company: '',
+      location: '',
+      language: safeLang,
+      voiceName: safeVoiceName,
+      systemPrompt: resolvedPrompt,
+      inboundGreeting: resolvedGreeting,
+      subdomain: 'voice-demo',
+      googleAccessToken: accessToken,
+      status: 'Calling',
+      startedAt: formatIstTimestamp(new Date(nowMs)),
+      endedAt: null,
+      durationSeconds: 0,
+      summary: '',
+      transcript: [],
+      sheetSynced: false,
+      interestedSheetSynced: false,
+      interestAnalysis: null,
+      bookingDetails: null,
+      bookingSheetSynced: false,
+      error: null,
+      terminal: false,
+      streamConnected: false,
+      startedAtMs: nowMs,
+      lastPolledExotelAt: nowMs,
+    };
+
+    storeCallRecord(record);
+    saveInboundStore();
+
+    for (const [k, v] of pendingVoiceDemoTickets.entries()) {
+      if (v.expiresAt <= nowMs) pendingVoiceDemoTickets.delete(k);
+    }
+    pendingVoiceDemoTickets.set(ticket, { callSid, expiresAt: nowMs + 90_000 });
+
+    console.log(
+      `[Inbound Demo] Created session CallSid=${callSid} CallerPhone=${resolvedPhone} Lang=${safeLang}`
+    );
+
+    res.json({
+      callSid,
+      ticket,
+      status: 'Calling',
+      historyEntry: toPublicHistoryEntry(record),
+    });
+  });
+
+  // Read & persist server-side Inbound Greeting & Booking Instructions (used automatically on direct ExoPhone calls)
+  app.get('/api/config/inbound', async (req, res) => {
+    const accessToken = extractBearerToken(req);
+    const verifiedUser = accessToken ? await verifyGoogleAccessToken(accessToken) : null;
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Google sign-in is required to read inbound configuration.' });
+      return;
+    }
+    res.json({ config: inboundAgentConfig });
+  });
+
+  app.post('/api/config/inbound', async (req, res) => {
+    const accessToken = extractBearerToken(req);
+    const verifiedUser = accessToken ? await verifyGoogleAccessToken(accessToken) : null;
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Google sign-in is required to update inbound configuration.' });
+      return;
+    }
+
+    const { language, voiceName, inboundGreeting, inboundPrompt } = req.body ?? {};
+    const safeLang: ConversationLanguage =
+      language === 'Hindi' || language === 'English' || language === 'Hinglish'
+        ? language
+        : inboundAgentConfig.language;
+    const safeVoice =
+      typeof voiceName === 'string' &&
+      (ALLOWED_VOICE_NAMES as readonly string[]).includes(voiceName)
+        ? voiceName
+        : inboundAgentConfig.voiceName;
+
+    inboundAgentConfig = {
+      language: safeLang,
+      voiceName: safeVoice,
+      inboundGreeting:
+        typeof inboundGreeting === 'string' && inboundGreeting.trim()
+          ? inboundGreeting.trim().slice(0, 600)
+          : getDefaultInboundGreetingForLanguage(safeLang),
+      inboundPrompt:
+        typeof inboundPrompt === 'string' && inboundPrompt.trim()
+          ? inboundPrompt.trim().slice(0, 4000)
+          : getDefaultInboundPromptForLanguage(safeLang),
+      updatedAt: new Date().toISOString(),
+    };
+    saveInboundStore();
+    res.json({ saved: true, config: inboundAgentConfig });
+  });
+
+  // Fetch durable server-side inbound bookings (works even when Google Sheet is not yet connected)
+  app.get('/api/bookings', async (req, res) => {
+    const accessToken = extractBearerToken(req);
+    const verifiedUser = accessToken ? await verifyGoogleAccessToken(accessToken) : null;
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Google sign-in is required to view inbound bookings.' });
+      return;
+    }
+
+    const spreadsheetIdParam =
+      typeof req.query.spreadsheetId === 'string'
+        ? extractSpreadsheetId(req.query.spreadsheetId) || ''
+        : '';
+
+    const bookings: InboundBookingRecord[] = Array.from(inboundBookingsById.values())
+      .map(({ syncedSpreadsheetIds, ...rest }) => ({
+        ...rest,
+        sheetSynced: spreadsheetIdParam
+          ? syncedSpreadsheetIds.includes(spreadsheetIdParam)
+          : syncedSpreadsheetIds.length > 0,
+      }))
+      .reverse();
+
+    const confirmedBookings = bookings.filter((b) => b.bookingStatus === 'Confirmed').length;
+    const syncedToSheetCount = bookings.filter((b) => b.sheetSynced).length;
+    const pendingSyncCount = bookings.filter((b) => !b.sheetSynced).length;
+
+    res.json({
+      spreadsheetId: spreadsheetIdParam || null,
+      spreadsheetTitle: null,
+      sheetTab: BOOKINGS_SHEET_TAB_NAME,
+      sheetGid: null,
+      sheetExists: false,
+      bookings,
+      totalInboundCalls: Math.max(getInboundCallCount(), bookings.length),
+      confirmedBookings,
+      syncedToSheetCount,
+      pendingSyncCount,
+      syncedAt: new Date().toISOString(),
+    });
+  });
+
+  // Sync durable server bookings into the connected Google Spreadsheet's "Bookings" tab & merge live sheet rows
+  app.post('/api/sheets/bookings/sync', async (req, res) => {
+    const accessToken = extractBearerToken(req);
+    const verifiedUser = accessToken ? await verifyGoogleAccessToken(accessToken) : null;
+    if (!accessToken || !verifiedUser) {
+      res.status(401).json({
+        error: 'Google sign-in is required to sync the Bookings Google Sheet.',
+        requiresRetryAuth: true,
+      });
+      return;
+    }
+
+    const { spreadsheetId: rawSpreadsheetId, ensureTab = false } = req.body ?? {};
+    const spreadsheetId = extractSpreadsheetId(String(rawSpreadsheetId || ''));
+    if (!spreadsheetId) {
+      res.status(400).json({ error: 'Valid Google Sheet URL or Spreadsheet ID is required.' });
+      return;
+    }
+
+    try {
+      const result = await fetchBookingsSheetSync({
+        spreadsheetId,
+        accessToken,
+        ensureTab: Boolean(ensureTab),
+      });
+      if (result.syncedNewCount && result.syncedNewCount > 0) {
+        broadcastAllOwnersEvent('bookings_updated', {
+          spreadsheetId,
+          syncedNewCount: result.syncedNewCount,
+          at: new Date().toISOString(),
+        });
+      }
+      res.json(result);
+    } catch (error) {
+      const status = (error as { statusCode?: number }).statusCode || 502;
+      const message =
+        error instanceof Error ? error.message : 'Failed to sync Bookings Google Sheet.';
+      res.status(status).json({
+        error: message,
+        ...(status === 401 ? { requiresRetryAuth: true } : {}),
+      });
+    }
+  });
+
   app.get('/api/calls/history', async (req, res) => {
     const accessToken = extractBearerToken(req);
     const verifiedUser = accessToken ? await verifyGoogleAccessToken(accessToken) : null;
@@ -1843,7 +3613,7 @@ async function startServer() {
     }
 
     const entries = Array.from(callRecords.values())
-      .filter((rec) => rec.ownerSub === verifiedUser.sub)
+      .filter((rec) => rec.ownerSub === verifiedUser.sub || rec.callDirection === 'inbound')
       .sort((a, b) => b.startedAtMs - a.startedAtMs)
       .map(toPublicHistoryEntry);
     res.json({ history: entries });
@@ -1858,18 +3628,350 @@ async function startServer() {
     }
 
     const rec = callRecords.get(req.params.callSid);
-    if (!rec || rec.ownerSub !== verifiedUser.sub) {
+    if (!rec || (rec.ownerSub !== verifiedUser.sub && rec.callDirection !== 'inbound')) {
       res.status(404).json({ error: 'Call record not found.' });
       return;
     }
 
-    await pollExotelCallStatus(rec);
+    if (rec.finalizingPromise) {
+      await rec.finalizingPromise;
+    } else {
+      await pollExotelCallStatus(rec);
+    }
 
     res.json({
       terminal: rec.terminal,
       streamConnected: rec.streamConnected,
       historyEntry: toPublicHistoryEntry(rec),
     });
+  });
+
+  // Issue a short-lived single-use ticket for real-time SSE updates (never puts Bearer tokens in URLs)
+  app.post('/api/events/ticket', async (req, res) => {
+    const accessToken = extractBearerToken(req);
+    const verifiedUser = accessToken ? await verifyGoogleAccessToken(accessToken) : null;
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Google sign-in is required for live updates.' });
+      return;
+    }
+
+    const nowMs = Date.now();
+    for (const [k, v] of pendingSseTickets.entries()) {
+      if (v.expiresAt <= nowMs) pendingSseTickets.delete(k);
+    }
+    const ticket = crypto.randomBytes(24).toString('hex');
+    pendingSseTickets.set(ticket, { ownerSub: verifiedUser.sub, expiresAt: nowMs + 60_000 });
+    res.json({ ticket });
+  });
+
+  // Real-time Server-Sent Events stream pushing instant call finalization & interest analytics updates
+  app.get('/api/events', (req, res) => {
+    const ticket = String(req.query.ticket || '').trim();
+    const ticketData = ticket ? pendingSseTickets.get(ticket) : undefined;
+    if (!ticketData || ticketData.expiresAt <= Date.now()) {
+      if (ticket) pendingSseTickets.delete(ticket);
+      res.status(401).json({ error: 'Invalid or expired live-stream ticket.' });
+      return;
+    }
+    pendingSseTickets.delete(ticket);
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const ownerSub = ticketData.ownerSub;
+    let clientSet = sseClientsByOwner.get(ownerSub);
+    if (!clientSet) {
+      clientSet = new Set();
+      sseClientsByOwner.set(ownerSub, clientSet);
+    }
+    clientSet.add(res);
+    res.write(`event: connected\ndata: ${JSON.stringify({ at: new Date().toISOString() })}\n\n`);
+
+    const keepAlive = setInterval(() => {
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        clearInterval(keepAlive);
+      }
+    }, 25_000);
+
+    req.on('close', () => {
+      clearInterval(keepAlive);
+      clientSet?.delete(res);
+      if (clientSet && clientSet.size === 0) {
+        sseClientsByOwner.delete(ownerSub);
+      }
+    });
+  });
+
+  // Fetch live Interested Customers Google Sheet rows, flush any pending completed calls,
+  // optionally analyze past completed primary-sheet summaries, and compute percentage analytics
+  app.post('/api/sheets/interested/sync', async (req, res) => {
+    const accessToken = extractBearerToken(req);
+    if (!accessToken) {
+      res.status(401).json({
+        error: 'Google sign-in is required to read your Interested Customers sheet.',
+        requiresRetryAuth: true,
+      });
+      return;
+    }
+
+    const {
+      spreadsheetId: rawSpreadsheetId,
+      primarySheetTab,
+      totalCustomersInSheet,
+      analyzePastCalls = false,
+    } = req.body ?? {};
+    const spreadsheetId = extractSpreadsheetId(String(rawSpreadsheetId || ''));
+    if (!spreadsheetId) {
+      res.status(400).json({ error: 'Google Sheet URL or Spreadsheet ID is required.' });
+      return;
+    }
+
+    const cleanPrimaryTab =
+      typeof primarySheetTab === 'string' ? primarySheetTab.replace(/[\r\n]/g, '').trim() : '';
+
+    try {
+      const verifiedUser = await verifyGoogleAccessToken(accessToken);
+      if (verifiedUser) {
+        await flushUnsyncedCallRecordsToSheet({
+          ownerSub: verifiedUser.sub,
+          spreadsheetId,
+          accessToken,
+        });
+      }
+
+      let result = await fetchInterestedSheetAnalytics({
+        spreadsheetId,
+        accessToken,
+        totalCustomersInSheet:
+          typeof totalCustomersInSheet === 'number' && Number.isFinite(totalCustomersInSheet)
+            ? totalCustomersInSheet
+            : undefined,
+      });
+
+      // Automatically backfill from completed primary-sheet call summaries when explicitly requested
+      // OR when the Interested Customers sheet currently has 0 rows and a primary tab is linked.
+      if (cleanPrimaryTab && (Boolean(analyzePastCalls) || result.records.length === 0)) {
+        const backfilled = await backfillInterestedFromPrimarySheet({
+          spreadsheetId,
+          primarySheetTab: cleanPrimaryTab,
+          accessToken,
+          existingInterestedRecords: result.records,
+        });
+        if (backfilled > 0) {
+          result = await fetchInterestedSheetAnalytics({
+            spreadsheetId,
+            accessToken,
+            totalCustomersInSheet:
+              typeof totalCustomersInSheet === 'number' && Number.isFinite(totalCustomersInSheet)
+                ? totalCustomersInSheet
+                : undefined,
+          });
+          if (verifiedUser) {
+            broadcastOwnerEvent(verifiedUser.sub, 'interest_updated', {
+              spreadsheetId,
+              backfilled,
+              at: new Date().toISOString(),
+            });
+          }
+        }
+      }
+
+      res.json(result);
+    } catch (error) {
+      const status = (error as { statusCode?: number }).statusCode || 502;
+      const message =
+        error instanceof Error ? error.message : 'Failed to sync Interested Customers sheet.';
+      res.status(status).json({
+        error: message,
+        ...(status === 401 ? { requiresRetryAuth: true } : {}),
+      });
+    }
+  });
+
+  // Record a finalized call's extracted interests into the Interested Customers Google Sheet (guaranteed post-call sync)
+  app.post('/api/sheets/interested/record', async (req, res) => {
+    const accessToken = extractBearerToken(req);
+    const verifiedUser = accessToken ? await verifyGoogleAccessToken(accessToken) : null;
+    if (!accessToken || !verifiedUser) {
+      res.status(401).json({
+        error: 'Google sign-in is required to update the Interested Customers sheet.',
+        requiresRetryAuth: true,
+      });
+      return;
+    }
+
+    const { callSid, totalCustomersInSheet } = req.body ?? {};
+    if (!callSid || typeof callSid !== 'string') {
+      res.status(400).json({ error: 'callSid is required.' });
+      return;
+    }
+
+    const rec = callRecords.get(callSid);
+    if (!rec || rec.ownerSub !== verifiedUser.sub) {
+      res.status(404).json({ error: 'Call record not found.' });
+      return;
+    }
+
+    try {
+      if (rec.finalizingPromise) {
+        await rec.finalizingPromise;
+      }
+
+      if (!rec.interestAnalysis || rec.summaryFallback) {
+        rec.googleAccessToken = accessToken;
+        if (!rec.terminal) {
+          await finalizeCallRecord(rec);
+        } else {
+          const analysisRes = await summarizeCallTranscript(rec);
+          rec.interestAnalysis = analysisRes.interestAnalysis;
+          rec.summary = analysisRes.summary || rec.summary;
+          rec.summaryFallback = Boolean(analysisRes.usedFallback);
+          rec.googleAccessToken = undefined;
+        }
+      }
+
+      let writeSummary = {
+        sheetTab: INTERESTED_SHEET_TAB_NAME,
+        sheetGid: null as number | null,
+        inserted: 0,
+        updated: 0,
+      };
+      if (
+        rec.interestAnalysis?.interested &&
+        rec.interestAnalysis.interests.length > 0 &&
+        !rec.interestedSheetSynced
+      ) {
+        writeSummary = await upsertInterestedCustomerInSheet({
+          spreadsheetId: rec.spreadsheetId,
+          accessToken,
+          customerName: rec.customerName,
+          phone: rec.phone,
+          email: rec.email,
+          company: rec.company,
+          location: rec.location,
+          callSid: rec.callSid,
+          sourceRowNumber: rec.rowNumber,
+          timestamp: rec.endedAt || formatIstTimestamp(),
+          analysis: rec.interestAnalysis,
+        });
+        rec.interestedSheetSynced = true;
+      }
+
+      const analyticsResult = await fetchInterestedSheetAnalytics({
+        spreadsheetId: rec.spreadsheetId,
+        accessToken,
+        totalCustomersInSheet:
+          typeof totalCustomersInSheet === 'number' && Number.isFinite(totalCustomersInSheet)
+            ? totalCustomersInSheet
+            : undefined,
+      });
+
+      broadcastOwnerEvent(verifiedUser.sub, 'interest_updated', {
+        callSid: rec.callSid,
+        spreadsheetId: rec.spreadsheetId,
+        at: new Date().toISOString(),
+      });
+
+      res.json({
+        recorded: Boolean(rec.interestedSheetSynced),
+        ...writeSummary,
+        historyEntry: toPublicHistoryEntry(rec),
+        interestedSheet: analyticsResult,
+      });
+    } catch (error) {
+      const status = (error as { statusCode?: number }).statusCode || 502;
+      const message =
+        error instanceof Error ? error.message : 'Failed to update Interested Customers sheet.';
+      res.status(status).json({
+        error: message,
+        ...(status === 401 ? { requiresRetryAuth: true } : {}),
+      });
+    }
+  });
+
+  // Ensure the Interested Customers tab exists & sync any unsynced interested calls + past primary-sheet summaries
+  app.post('/api/sheets/interested/ensure', async (req, res) => {
+    const accessToken = extractBearerToken(req);
+    const verifiedUser = accessToken ? await verifyGoogleAccessToken(accessToken) : null;
+    if (!accessToken || !verifiedUser) {
+      res.status(401).json({
+        error: 'Google sign-in is required to create or sync the Interested Customers sheet.',
+        requiresRetryAuth: true,
+      });
+      return;
+    }
+
+    const { spreadsheetId: rawSpreadsheetId, primarySheetTab, totalCustomersInSheet } = req.body ?? {};
+    const spreadsheetId = extractSpreadsheetId(String(rawSpreadsheetId || ''));
+    if (!spreadsheetId) {
+      res.status(400).json({ error: 'Valid Google Sheet URL or Spreadsheet ID is required.' });
+      return;
+    }
+
+    const cleanPrimaryTab =
+      typeof primarySheetTab === 'string' ? primarySheetTab.replace(/[\r\n]/g, '').trim() : '';
+
+    try {
+      await ensureInterestedSheetTab(spreadsheetId, accessToken);
+
+      let syncedCount = await flushUnsyncedCallRecordsToSheet({
+        ownerSub: verifiedUser.sub,
+        spreadsheetId,
+        accessToken,
+      });
+
+      let interestedSheet = await fetchInterestedSheetAnalytics({
+        spreadsheetId,
+        accessToken,
+        totalCustomersInSheet:
+          typeof totalCustomersInSheet === 'number' && Number.isFinite(totalCustomersInSheet)
+            ? totalCustomersInSheet
+            : undefined,
+      });
+
+      if (cleanPrimaryTab) {
+        const backfilled = await backfillInterestedFromPrimarySheet({
+          spreadsheetId,
+          primarySheetTab: cleanPrimaryTab,
+          accessToken,
+          existingInterestedRecords: interestedSheet.records,
+        });
+        if (backfilled > 0) {
+          syncedCount += backfilled;
+          interestedSheet = await fetchInterestedSheetAnalytics({
+            spreadsheetId,
+            accessToken,
+            totalCustomersInSheet:
+              typeof totalCustomersInSheet === 'number' && Number.isFinite(totalCustomersInSheet)
+                ? totalCustomersInSheet
+                : undefined,
+          });
+        }
+      }
+
+      broadcastOwnerEvent(verifiedUser.sub, 'interest_updated', {
+        spreadsheetId,
+        syncedCount,
+        at: new Date().toISOString(),
+      });
+
+      res.json({
+        syncedCallsCount: syncedCount,
+        interestedSheet,
+      });
+    } catch (error) {
+      const status = (error as { statusCode?: number }).statusCode || 502;
+      const message =
+        error instanceof Error ? error.message : 'Failed to initialize Interested Customers sheet.';
+      res.status(status).json({
+        error: message,
+        ...(status === 401 ? { requiresRetryAuth: true } : {}),
+      });
+    }
   });
 
   const handleExotelWebhook = async (req: express.Request, res: express.Response) => {
@@ -2280,6 +4382,9 @@ async function startServer() {
         }
         liveSession = null;
       }
+      if (activeRecord) {
+        activeRecord.streamActive = false;
+      }
       if (activeRecord && !activeRecord.terminal) {
         const finalStatus: CallStatus =
           activeRecord.transcript.length > 0 || outboundChunks > 0 ? 'Completed' : 'No Answer';
@@ -2347,47 +4452,69 @@ async function startServer() {
           const parsedCustom = parseExotelCustomField(startMeta.customRaw);
           const normFrom = startMeta.from ? normalizeIndianPhone(startMeta.from).normalized : '';
           const normTo = startMeta.to ? normalizeIndianPhone(startMeta.to).normalized : '';
+          const exoDigits = getExotelCallerId().replace(/\D/g, '').slice(-10);
+          const toDigits = String(startMeta.to || '').replace(/\D/g, '').slice(-10);
+          const fromDigits = String(startMeta.from || '').replace(/\D/g, '').slice(-10);
+          const matchesConfiguredExoPhone = Boolean(
+            exoDigits && (toDigits === exoDigits || fromDigits === exoDigits)
+          );
 
-          const isLocalCandidate = (r: InternalCallRecord | undefined): r is InternalCallRecord =>
-            Boolean(r && !r.terminal && r.subdomain !== 'voice-demo');
-          const isUnattachedLocalCandidate = (
+          const isLocalOutboundCandidate = (
             r: InternalCallRecord | undefined
-          ): r is InternalCallRecord => Boolean(isLocalCandidate(r) && !r.streamConnected);
+          ): r is InternalCallRecord =>
+            Boolean(r && !r.terminal && r.subdomain !== 'voice-demo' && r.callDirection !== 'inbound');
+          const isUnattachedOutboundCandidate = (
+            r: InternalCallRecord | undefined
+          ): r is InternalCallRecord => Boolean(isLocalOutboundCandidate(r) && !r.streamConnected);
 
-          let matched: InternalCallRecord | null = null;
-          if (startMeta.callSid && isLocalCandidate(callRecords.get(startMeta.callSid))) {
-            matched = callRecords.get(startMeta.callSid)!;
+          // Match an existing active outbound call strictly by CallSid, custom row+phone, or customer phone number
+          // (never hijack an unrelated outbound call when an inbound customer dials our ExoPhone directly!)
+          let matchedOutbound: InternalCallRecord | null = null;
+          if (startMeta.callSid && isLocalOutboundCandidate(callRecords.get(startMeta.callSid))) {
+            matchedOutbound = callRecords.get(startMeta.callSid)!;
           } else if (parsedCustom.rowNumber && parsedCustom.phone) {
-            matched =
+            matchedOutbound =
               Array.from(callRecords.values()).find(
                 (r) =>
-                  isUnattachedLocalCandidate(r) &&
+                  isUnattachedOutboundCandidate(r) &&
                   r.rowNumber === parsedCustom.rowNumber &&
                   r.phone === parsedCustom.phone
               ) ?? null;
           } else if (normFrom || normTo) {
             const nowMs = Date.now();
-            matched =
+            matchedOutbound =
               Array.from(callRecords.values())
                 .filter(
                   (r) =>
-                    isUnattachedLocalCandidate(r) &&
-                    nowMs - r.startedAtMs <= 5 * 60_000 &&
-                    (r.phone === normFrom || r.phone === normTo)
+                    isUnattachedOutboundCandidate(r) &&
+                    nowMs - r.startedAtMs <= 3 * 60_000 &&
+                    ((normFrom && r.phone === normFrom && fromDigits !== exoDigits) ||
+                      (normTo && r.phone === normTo && toDigits !== exoDigits))
                 )
                 .sort((a, b) => b.startedAtMs - a.startedAtMs)[0] ?? null;
           }
-          if (!matched) {
+
+          let modeDetection = detectExotelCallMode({
+            customRaw: startMeta.customRaw,
+            customParams: startMeta.customParams,
+            from: startMeta.from,
+            to: startMeta.to,
+            hasMatchedOutboundRecord: Boolean(matchedOutbound),
+          });
+
+          // Only fall back to most-recent unattached outbound call when outbound metadata was explicitly present
+          if (!matchedOutbound && modeDetection.hasOutboundMetadata) {
             const nowMs = Date.now();
-            matched =
+            matchedOutbound =
               Array.from(callRecords.values())
-                .filter((r) => isUnattachedLocalCandidate(r) && nowMs - r.startedAtMs <= 180_000)
+                .filter((r) => isUnattachedOutboundCandidate(r) && nowMs - r.startedAtMs <= 180_000)
                 .sort((a, b) => b.startedAtMs - a.startedAtMs)[0] ?? null;
           }
 
-          // Cross-server / restart resilience: if call was initiated from another server (e.g. AI Studio)
-          // or after a process restart, verify Exotel account_sid or live CallSid via Exotel REST API
-          // instead of hanging up with 1008!
+          let matched: InternalCallRecord | null = matchedOutbound;
+
+          // Cross-server / restart resilience & Direct Inbound Call handling:
+          // Verify Exotel legitimacy via account_sid, Exotel REST API CallSid lookup, or configured ExoPhone match
           if (!matched) {
             const configuredSid = getExotelSid().toLowerCase();
             const accountSidMatches =
@@ -2400,41 +4527,62 @@ async function startServer() {
               apiCheck = await verifyExotelCallSidWithApi(startMeta.callSid);
             }
 
-            if (accountSidMatches || apiCheck.valid) {
-              const apiCustom = parseExotelCustomField(apiCheck.customField || startMeta.customRaw);
-              const fallbackPhone =
-                apiCustom.phone ||
-                parsedCustom.phone ||
-                normFrom ||
-                normTo ||
-                startMeta.from ||
-                'Unknown';
-              const fallbackLang: ConversationLanguage =
-                apiCustom.language || parsedCustom.language || 'Hinglish';
-              const fallbackVoice =
-                apiCustom.voiceName &&
-                (ALLOWED_VOICE_NAMES as readonly string[]).includes(apiCustom.voiceName)
+            if (accountSidMatches || apiCheck.valid || matchesConfiguredExoPhone) {
+              const combinedCustomRaw = apiCheck.customField || startMeta.customRaw;
+              modeDetection = detectExotelCallMode({
+                customRaw: combinedCustomRaw,
+                customParams: startMeta.customParams,
+                from: apiCheck.from || startMeta.from,
+                to: apiCheck.to || startMeta.to,
+                hasMatchedOutboundRecord: false,
+              });
+              const apiCustom = modeDetection.parsedCustom;
+              const nowMs = Date.now();
+              const attachedSid = startMeta.callSid || `exo_${modeDetection.mode}_${nowMs}`;
+              const rawCallerPhone =
+                modeDetection.mode === 'inbound'
+                  ? apiCheck.from || startMeta.from || modeDetection.callerPhone || 'Unknown Caller'
+                  : apiCustom.phone || normFrom || normTo || startMeta.from || 'Unknown';
+              const parsedCaller = normalizeIndianPhone(rawCallerPhone);
+              const resolvedPhone = parsedCaller.valid
+                ? parsedCaller.normalized
+                : rawCallerPhone.trim() || 'Unknown Caller';
+
+              const isInboundCall = modeDetection.mode === 'inbound';
+              const resolvedLang: ConversationLanguage = isInboundCall
+                ? inboundAgentConfig.language
+                : apiCustom.language || parsedCustom.language || 'Hinglish';
+              const resolvedVoice = isInboundCall
+                ? inboundAgentConfig.voiceName
+                : apiCustom.voiceName &&
+                    (ALLOWED_VOICE_NAMES as readonly string[]).includes(apiCustom.voiceName)
                   ? apiCustom.voiceName
                   : parsedCustom.voiceName &&
                       (ALLOWED_VOICE_NAMES as readonly string[]).includes(parsedCustom.voiceName)
                     ? parsedCustom.voiceName
                     : 'Kore';
-              const nowMs = Date.now();
-              const attachedSid = startMeta.callSid || `exo_stream_${nowMs}`;
 
-              matched = {
+              const attachedRecord: InternalCallRecord = {
                 callSid: attachedSid,
-                ownerSub: 'exotel-stream',
+                callDirection: isInboundCall ? 'inbound' : 'outbound',
+                ownerSub: isInboundCall ? 'inbound-exotel' : 'exotel-stream',
                 webhookToken: crypto.randomBytes(24).toString('hex'),
-                spreadsheetId: '',
-                sheetTab: '',
-                rowNumber: apiCustom.rowNumber || parsedCustom.rowNumber || 0,
-                customerName: apiCustom.name || parsedCustom.name || 'Customer',
-                phone: fallbackPhone,
+                spreadsheetId: apiCustom.sheetId || '',
+                sheetTab: isInboundCall ? BOOKINGS_SHEET_TAB_NAME : '',
+                rowNumber: isInboundCall ? 0 : apiCustom.rowNumber || parsedCustom.rowNumber || 0,
+                customerName: isInboundCall
+                  ? 'Inbound Caller'
+                  : apiCustom.name || parsedCustom.name || 'Customer',
+                phone: resolvedPhone,
+                email: '',
                 company: '',
-                language: fallbackLang,
-                voiceName: fallbackVoice,
-                systemPrompt: getDefaultPromptForLanguage(fallbackLang),
+                location: '',
+                language: resolvedLang,
+                voiceName: resolvedVoice,
+                systemPrompt: isInboundCall
+                  ? inboundAgentConfig.inboundPrompt
+                  : getDefaultPromptForLanguage(resolvedLang),
+                inboundGreeting: isInboundCall ? inboundAgentConfig.inboundGreeting : undefined,
                 subdomain:
                   apiCheck.subdomain ||
                   sanitizeExotelSubdomain(cleanEnvValue(process.env.EXOTEL_SUBDOMAIN)) ||
@@ -2446,21 +4594,38 @@ async function startServer() {
                 summary: '',
                 transcript: [],
                 sheetSynced: false,
+                interestedSheetSynced: false,
+                interestAnalysis: null,
+                bookingDetails: null,
+                bookingSheetSynced: false,
                 error: null,
                 terminal: false,
                 streamConnected: true,
                 startedAtMs: nowMs,
                 lastPolledExotelAt: nowMs,
               };
-              storeCallRecord(matched);
+              matched = attachedRecord;
+              storeCallRecord(attachedRecord);
+              if (isInboundCall) {
+                saveInboundStore();
+                broadcastAllOwnersEvent('inbound_call_started', {
+                  callSid: attachedSid,
+                  phone: resolvedPhone,
+                  startedAt: attachedRecord.startedAt,
+                  at: new Date().toISOString(),
+                });
+              }
+              const verifiedBy = accountSidMatches
+                ? 'account_sid'
+                : apiCheck.valid
+                  ? 'exotel_api'
+                  : 'exophone_match';
               recordVoicebotEvent(
-                'ws_attached_verified',
-                `Verified via ${accountSidMatches ? 'account_sid' : 'Exotel API'} CallSid=${attachedSid} Rate=${exotelSampleRate}Hz`
+                isInboundCall ? 'inbound_call_attached' : 'ws_attached_verified',
+                `Mode=${modeDetection.mode} (${modeDetection.reason}) via ${verifiedBy} CallSid=${attachedSid} Phone=${resolvedPhone} Rate=${exotelSampleRate}Hz`
               );
               console.log(
-                `[Exotel Voicebot WS] Attached cross-process verified call CallSid=${attachedSid} (verifiedBy=${
-                  accountSidMatches ? 'account_sid' : 'exotel_api'
-                })`
+                `[Exotel Voicebot WS] Attached ${modeDetection.mode.toUpperCase()} call CallSid=${attachedSid} Phone=${resolvedPhone} Reason=${modeDetection.reason} (verifiedBy=${verifiedBy})`
               );
             }
           }
@@ -2474,20 +4639,22 @@ async function startServer() {
             console.warn(
               `[Exotel Voicebot WS] Rejected unverified media stream start (callSid=${startMeta.callSid || 'none'}, accountSid=${startMeta.accountSid || 'none'}).`
             );
-            exotelWs.close(1008, 'No matching active outbound call session');
+            exotelWs.close(1008, 'No matching verified Exotel call session');
             return;
           }
 
           activeRecord = matched;
           activeRecord.streamConnected = true;
+          activeRecord.streamActive = true;
           activeRecord.status = 'Calling';
 
+          const isInboundCall = activeRecord.callDirection === 'inbound';
           recordVoicebotEvent(
             'ws_start',
-            `CallSid=${activeRecord.callSid} StreamSid=${streamSid || 'none'} Rate=${exotelSampleRate}Hz`
+            `Mode=${activeRecord.callDirection} CallSid=${activeRecord.callSid} StreamSid=${streamSid || 'none'} Rate=${exotelSampleRate}Hz`
           );
           console.log(
-            `[Exotel Voicebot WS] Stream attached CallSid=${activeRecord.callSid} StreamSid=${streamSid || 'none'} Rate=${exotelSampleRate}Hz InactivityTimeout=${CALL_INACTIVITY_TIMEOUT_MS}ms`
+            `[Exotel Voicebot WS] Stream attached Mode=${activeRecord.callDirection.toUpperCase()} CallSid=${activeRecord.callSid} StreamSid=${streamSid || 'none'} Rate=${exotelSampleRate}Hz InactivityTimeout=${CALL_INACTIVITY_TIMEOUT_MS}ms`
           );
 
           if (!process.env.GEMINI_API_KEY) {
@@ -2504,12 +4671,24 @@ async function startServer() {
           activeLanguage = language;
           const voiceName = activeRecord.voiceName || 'Kore';
           const basePrompt =
-            activeRecord.systemPrompt || getDefaultPromptForLanguage(language);
-          const systemInstruction =
-            `${basePrompt}\n\n` +
-            `Conversation language: ${language}. You are on a live outbound phone call with ${customerName}${companyPart}. ` +
-            `Speak naturally, politely, and concisely like a real Indian outbound calling representative. Wait for the customer to respond after your greeting.\n\n` +
-            buildCallTerminationInstruction(language);
+            activeRecord.systemPrompt ||
+            (isInboundCall
+              ? getDefaultInboundPromptForLanguage(language)
+              : getDefaultPromptForLanguage(language));
+          const systemInstruction = isInboundCall
+            ? buildInboundBookingSystemInstruction({
+                language,
+                inboundPrompt: basePrompt,
+                callerPhone: activeRecord.phone,
+              })
+            : `${basePrompt}\n\n` +
+              `Conversation language: ${language}. You are on a live outbound phone call with ${customerName}${companyPart}. ` +
+              `Speak naturally, politely, and concisely like a real Indian outbound calling representative. Wait for the customer to respond after your greeting.\n\n` +
+              buildCallTerminationInstruction(language);
+
+          const liveTools: FunctionDeclaration[] = isInboundCall
+            ? [SAVE_INBOUND_BOOKING_TOOL, END_CALL_TOOL]
+            : [END_CALL_TOOL];
 
           try {
             liveSession = await liveAi.live.connect({
@@ -2523,13 +4702,66 @@ async function startServer() {
                 },
                 inputAudioTranscription: {},
                 outputAudioTranscription: {},
-                tools: [{ functionDeclarations: [END_CALL_TOOL] }],
+                tools: [{ functionDeclarations: liveTools }],
                 systemInstruction,
               },
               callbacks: {
                 onmessage: (message: LiveServerMessage) => {
-                  // Handle native end_call tool calls from Gemini Live
+                  // Handle native tool calls (save_inbound_booking & end_call) from Gemini Live
                   for (const call of message.toolCall?.functionCalls ?? []) {
+                    if (call.name === 'save_inbound_booking' && activeRecord) {
+                      const rawArgs =
+                        call.args && typeof call.args === 'object'
+                          ? (call.args as Record<string, unknown>)
+                          : {};
+                      const bookingDetails = sanitizeInboundBookingPayload({
+                        ...rawArgs,
+                        customerName:
+                          rawArgs.customer_name || rawArgs.customerName || activeRecord.customerName,
+                        phone: activeRecord.phone,
+                      });
+                      if (!bookingDetails) continue;
+                      const savedBooking = recordOrUpdateInboundBooking({
+                        record: activeRecord,
+                        details: bookingDetails,
+                        callSummary:
+                          typeof rawArgs.call_summary === 'string' && rawArgs.call_summary.trim()
+                            ? rawArgs.call_summary.trim()
+                            : undefined,
+                      });
+                      lastActivityAtMs = Date.now();
+                      recordVoicebotEvent(
+                        'inbound_booking_saved',
+                        `callSid=${activeRecord.callSid} customer=${savedBooking.customerName} item=${savedBooking.equipmentItem}`
+                      );
+                      if (liveSession && call.id) {
+                        try {
+                          liveSession.sendToolResponse({
+                            functionResponses: [
+                              {
+                                id: call.id,
+                                name: call.name,
+                                response: {
+                                  status: 'saved',
+                                  booking_id: savedBooking.id,
+                                  customer_name: savedBooking.customerName,
+                                  equipment_item: savedBooking.equipmentItem,
+                                  details_or_quantity: savedBooking.detailsQuantity,
+                                  preferred_date_time: savedBooking.preferredDateTime,
+                                  booking_status: savedBooking.bookingStatus,
+                                  message:
+                                    'Booking has been saved successfully. Speak a clear, warm confirmation repeating the booked item and date/time in the customer’s language, and ask if they need anything else. Once they confirm they are done, say a short goodbye and call end_call.',
+                                },
+                              },
+                            ],
+                          });
+                        } catch {
+                          // ignore tool response send error
+                        }
+                      }
+                      continue;
+                    }
+
                     if (call.name !== 'end_call') continue;
                     const args = (call.args && typeof call.args === 'object' ? call.args : {}) as {
                       reason?: unknown;
@@ -2776,7 +5008,12 @@ async function startServer() {
             }
 
             liveSession.sendRealtimeInput({
-              text: buildLanguageGreetingInstruction(language, customerName),
+              text: isInboundCall
+                ? buildInboundGreetingInstruction({
+                    language,
+                    inboundGreeting: activeRecord.inboundGreeting,
+                  })
+                : buildLanguageGreetingInstruction(language, customerName),
             });
           } catch (geminiErr) {
             connectingLive = false;
@@ -2825,6 +5062,7 @@ async function startServer() {
       let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
       let isClosed = false;
       record.streamConnected = true;
+      record.streamActive = true;
       record.status = 'Calling';
 
       // Automatic call-ending & playback synchronization state (mirrors Exotel lifecycle)
@@ -2895,6 +5133,7 @@ async function startServer() {
           }
           liveSession = null;
         }
+        record.streamActive = false;
         if (!record.terminal) {
           await finalizeCallRecord(record, requestedStatus || 'Completed');
         }
@@ -2978,12 +5217,22 @@ async function startServer() {
       }, 2_000);
 
       try {
+        const isInboundDemo = record.callDirection === 'inbound';
         const companyPart = record.company ? ` from ${record.company}` : '';
-        const systemInstruction =
-          `${record.systemPrompt}\n\n` +
-          `Conversation language: ${record.language}. You are on a live outbound phone call with ${record.customerName}${companyPart}. ` +
-          `Speak naturally, politely, and concisely like a real Indian outbound calling representative. Wait for the customer to respond after your greeting.\n\n` +
-          buildCallTerminationInstruction(record.language);
+        const systemInstruction = isInboundDemo
+          ? buildInboundBookingSystemInstruction({
+              language: record.language,
+              inboundPrompt: record.systemPrompt,
+              callerPhone: record.phone,
+            })
+          : `${record.systemPrompt}\n\n` +
+            `Conversation language: ${record.language}. You are on a live outbound phone call with ${record.customerName}${companyPart}. ` +
+            `Speak naturally, politely, and concisely like a real Indian outbound calling representative. Wait for the customer to respond after your greeting.\n\n` +
+            buildCallTerminationInstruction(record.language);
+
+        const demoTools: FunctionDeclaration[] = isInboundDemo
+          ? [SAVE_INBOUND_BOOKING_TOOL, END_CALL_TOOL]
+          : [END_CALL_TOOL];
 
         liveSession = await liveAi.live.connect({
           model: 'gemini-4-live',
@@ -2996,13 +5245,66 @@ async function startServer() {
             },
             inputAudioTranscription: {},
             outputAudioTranscription: {},
-            tools: [{ functionDeclarations: [END_CALL_TOOL] }],
+            tools: [{ functionDeclarations: demoTools }],
             systemInstruction,
           },
           callbacks: {
             onmessage: (message: LiveServerMessage) => {
-              // Handle native end_call tool calls from Gemini Live
+              // Handle native tool calls (save_inbound_booking & end_call) from Gemini Live
               for (const call of message.toolCall?.functionCalls ?? []) {
+                if (call.name === 'save_inbound_booking') {
+                  const rawArgs =
+                    call.args && typeof call.args === 'object'
+                      ? (call.args as Record<string, unknown>)
+                      : {};
+                  const bookingDetails = sanitizeInboundBookingPayload({
+                    ...rawArgs,
+                    customerName:
+                      rawArgs.customer_name || rawArgs.customerName || record.customerName,
+                    phone: record.phone,
+                  });
+                  if (!bookingDetails) continue;
+                  const savedBooking = recordOrUpdateInboundBooking({
+                    record,
+                    details: bookingDetails,
+                    callSummary:
+                      typeof rawArgs.call_summary === 'string' && rawArgs.call_summary.trim()
+                        ? rawArgs.call_summary.trim()
+                        : undefined,
+                  });
+                  lastActivityAtMs = Date.now();
+                  sendJson({
+                    type: 'booking_saved',
+                    booking: savedBooking,
+                  });
+                  if (liveSession && call.id) {
+                    try {
+                      liveSession.sendToolResponse({
+                        functionResponses: [
+                          {
+                            id: call.id,
+                            name: call.name,
+                            response: {
+                              status: 'saved',
+                              booking_id: savedBooking.id,
+                              customer_name: savedBooking.customerName,
+                              equipment_item: savedBooking.equipmentItem,
+                              details_or_quantity: savedBooking.detailsQuantity,
+                              preferred_date_time: savedBooking.preferredDateTime,
+                              booking_status: savedBooking.bookingStatus,
+                              message:
+                                'Booking has been saved successfully. Speak a clear, warm confirmation repeating the booked item and date/time in the customer’s language, and ask if they need anything else. Once they confirm they are done, say a short goodbye and call end_call.',
+                            },
+                          },
+                        ],
+                      });
+                    } catch {
+                      // ignore tool response send error
+                    }
+                  }
+                  continue;
+                }
+
                 if (call.name !== 'end_call') continue;
                 const args = (call.args && typeof call.args === 'object' ? call.args : {}) as {
                   reason?: unknown;
@@ -3200,13 +5502,19 @@ async function startServer() {
         sendJson({
           type: 'ready',
           callSid: record.callSid,
+          callDirection: record.callDirection,
           customerName: record.customerName,
           language: record.language,
           voiceName: record.voiceName,
         });
 
         liveSession.sendRealtimeInput({
-          text: buildLanguageGreetingInstruction(record.language, record.customerName),
+          text: isInboundDemo
+            ? buildInboundGreetingInstruction({
+                language: record.language,
+                inboundGreeting: record.inboundGreeting,
+              })
+            : buildLanguageGreetingInstruction(record.language, record.customerName),
         });
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : 'Unable to start Gemini Live voice session.';

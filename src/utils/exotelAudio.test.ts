@@ -231,3 +231,52 @@ test('ExotelPcmChunker emits 3200-byte 200ms chunks at 8kHz and zero-pads final 
   // Subsequent flush is empty
   assert.equal(chunker.flush(), null);
 });
+
+test('detectExotelCallMode routes outbound metadata vs direct inbound customer calls accurately', async () => {
+  const { detectExotelCallMode } = await import('./exotelAudio.ts');
+
+  // 1. Outbound call with row/customerId/sheetId in CustomField
+  const outByCustom = detectExotelCallMode({
+    customRaw: 'row=3|customerId=row-3|sheetId=1AbCdEf|name=Rahul|phone=+919876543210',
+    from: '09513886363',
+    to: '+919876543210',
+  });
+  assert.equal(outByCustom.mode, 'outbound');
+  assert.equal(outByCustom.hasOutboundMetadata, true);
+  assert.equal(outByCustom.parsedCustom.rowNumber, 3);
+  assert.equal(outByCustom.parsedCustom.customerId, 'row-3');
+  assert.equal(outByCustom.parsedCustom.sheetId, '1AbCdEf');
+
+  // 2. Direct inbound call to ExoPhone (no outbound metadata, no matched outbound record)
+  const inboundDirect = detectExotelCallMode({
+    customRaw: '',
+    from: '+919820411209',
+    to: '09513886363',
+    hasMatchedOutboundRecord: false,
+  });
+  assert.equal(inboundDirect.mode, 'inbound');
+  assert.equal(inboundDirect.hasOutboundMetadata, false);
+  assert.equal(inboundDirect.reason, 'inbound_direct_call');
+  assert.equal(inboundDirect.callerPhone, '+919820411209');
+
+  // 3. Outbound call where Exotel stripped CustomField but matched an active outbound record by CallSid/phone
+  const outByRecord = detectExotelCallMode({
+    customRaw: '',
+    from: '09513886363',
+    to: '+919876543210',
+    hasMatchedOutboundRecord: true,
+  });
+  assert.equal(outByRecord.mode, 'outbound');
+  assert.equal(outByRecord.reason, 'matched_active_outbound_call');
+
+  // 4. Explicit inbound override
+  const explicitIn = detectExotelCallMode({
+    customRaw: 'mode=inbound',
+    from: '+919911223344',
+    to: '09513886363',
+    hasMatchedOutboundRecord: true,
+  });
+  assert.equal(explicitIn.mode, 'inbound');
+  assert.equal(explicitIn.reason, 'explicit_inbound');
+});
+

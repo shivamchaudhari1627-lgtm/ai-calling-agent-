@@ -1,19 +1,26 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertCircle,
+  ArrowRight,
+  BarChart3,
   FileSpreadsheet,
   Loader2,
   Mic,
   PhoneCall,
+  PhoneIncoming,
   PhoneOutgoing,
   RefreshCw,
   RotateCcw,
   Search,
   Square,
   Users,
+  X,
 } from 'lucide-react';
 import type {
   AgentConfig,
   CallStatus,
+  EquipmentInterestAnalytics,
+  InboundBookingRecord,
   MemberGender,
   ServerCapabilities,
   SheetColumnMap,
@@ -68,6 +75,18 @@ interface CustomersDashboardViewProps {
   ) => void;
   onStopBulkCalling: () => void;
   onResetStuckStatus: (customer: SheetCustomer) => void;
+  onDismissSheetError?: () => void;
+  onDismissCallError?: () => void;
+  interestAnalytics?: EquipmentInterestAnalytics;
+  onOpenInterestAnalytics?: () => void;
+  inboundSummary?: {
+    totalInboundCalls: number;
+    confirmedBookings: number;
+    pendingSyncCount: number;
+    recentBookings: InboundBookingRecord[];
+  };
+  onOpenBookings?: () => void;
+  onStartInboundDemo?: () => void;
 }
 
 const STATUS_STYLE: Record<CallStatus, string> = {
@@ -115,10 +134,17 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
   onStartBulkCalling,
   onStopBulkCalling,
   onResetStuckStatus,
+  onDismissSheetError,
+  onDismissCallError,
+  interestAnalytics,
+  onOpenInterestAnalytics,
+  inboundSummary,
+  onOpenBookings,
+  onStartInboundDemo,
 }) => {
   const [statusFilter, setStatusFilter] = useState<'ALL' | CallStatus>('ALL');
   const [groupFilter, setGroupFilter] = useState<'ALL' | MemberGender>('ALL');
-  const [includePreviouslyCalled, setIncludePreviouslyCalled] = useState(false);
+  const [includePreviouslyCalled, setIncludePreviouslyCalled] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
 
   const metrics = useMemo(() => {
@@ -214,16 +240,29 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
           </p>
         </div>
 
-        {isSheetConnected && bulkRunning && (
+        {isSheetConnected && (
           <div className="flex items-center gap-2.5 shrink-0">
-            <button
-              type="button"
-              onClick={onStopBulkCalling}
-              className="inline-flex items-center gap-1.5 rounded-md bg-red-700 px-4 py-2 text-xs font-medium text-white hover:bg-red-800 transition-colors whitespace-nowrap"
-            >
-              <Square className="h-3.5 w-3.5" />
-              Stop Group Calling
-            </button>
+            {bulkRunning ? (
+              <button
+                type="button"
+                onClick={onStopBulkCalling}
+                className="inline-flex items-center gap-1.5 rounded-md bg-red-700 px-4 py-2 text-xs font-medium text-white hover:bg-red-800 transition-colors whitespace-nowrap"
+              >
+                <Square className="h-3.5 w-3.5" />
+                Stop Group Calling
+              </button>
+            ) : (
+              <button
+                type="button"
+                data-testid="btn-header-call-all"
+                onClick={() => handleTriggerGroupCall('everyone')}
+                disabled={groupTargets.everyone.length === 0 || !canDialExotel}
+                className="inline-flex items-center gap-1.5 rounded-md bg-zinc-900 px-4 py-2 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-45 transition-colors whitespace-nowrap"
+              >
+                <PhoneOutgoing className="h-3.5 w-3.5" />
+                Call All Now ({groupTargets.everyone.length})
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -285,6 +324,151 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
         </div>
       </div>
 
+      {/* Live Equipment Interest Ratio Preview (auto-updated from Interested Customers Google Sheet) */}
+      {isSheetConnected && interestAnalytics && interestAnalytics.categories.length > 0 && (
+        <div
+          aria-label="Live equipment interest overview"
+          className="rounded-lg border border-zinc-200 bg-white px-5 py-4 space-y-3"
+        >
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-2">
+              <BarChart3 className="h-4 w-4 text-zinc-500 shrink-0" />
+              <h2 className="font-display text-sm font-semibold text-zinc-900">
+                Equipment Interest Ratio
+              </h2>
+              <span className="text-xs text-zinc-500 tabular-nums">
+                · {interestAnalytics.uniqueInterestedCustomers}{' '}
+                {interestAnalytics.uniqueInterestedCustomers === 1
+                  ? 'interested customer'
+                  : 'interested customers'}
+              </span>
+            </div>
+            {onOpenInterestAnalytics && (
+              <button
+                type="button"
+                onClick={onOpenInterestAnalytics}
+                className="inline-flex items-center gap-1 text-xs font-medium text-zinc-700 hover:text-zinc-900 transition-colors whitespace-nowrap"
+              >
+                Full Analytics
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+            {interestAnalytics.categories.slice(0, 4).map((cat) => (
+              <div key={cat.category} className="space-y-1.5">
+                <div className="flex items-baseline justify-between gap-2 text-xs">
+                  <span className="font-medium text-zinc-800 truncate" title={cat.category}>
+                    {cat.category}
+                  </span>
+                  <span className="font-mono font-semibold text-zinc-900 tabular-nums shrink-0">
+                    {cat.sharePercentage}%
+                  </span>
+                </div>
+                <div className="h-1.5 w-full rounded-sm bg-zinc-100 overflow-hidden">
+                  <div
+                    className="h-full rounded-sm bg-zinc-900 transition-all duration-300"
+                    style={{ width: `${Math.max(4, Math.min(100, cat.sharePercentage))}%` }}
+                  />
+                </div>
+                <div className="text-[11px] text-zinc-500 truncate tabular-nums">
+                  {cat.interestedCount} {cat.interestedCount === 1 ? 'lead' : 'leads'}
+                  {cat.equipments[0] ? ` · ${cat.equipments[0].name}` : ''}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Inbound Bookings Overview Card */}
+      {inboundSummary && (
+        <section
+          aria-label="Inbound bookings overview"
+          data-testid="card-inbound-bookings-summary"
+          className="rounded-lg border border-zinc-200 bg-white px-5 py-4 space-y-3"
+        >
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <PhoneIncoming className="h-4 w-4 text-zinc-500 shrink-0" />
+              <h2 className="font-display text-sm font-semibold text-zinc-900">
+                Inbound Bookings
+              </h2>
+              <span className="text-xs text-zinc-500 tabular-nums">
+                · {inboundSummary.totalInboundCalls} inbound{' '}
+                {inboundSummary.totalInboundCalls === 1 ? 'call' : 'calls'}
+                <span className="mx-1" aria-hidden="true">·</span>
+                <span className="font-medium text-emerald-700">
+                  {inboundSummary.confirmedBookings} confirmed
+                </span>
+                {inboundSummary.pendingSyncCount > 0 && (
+                  <>
+                    <span className="mx-1" aria-hidden="true">·</span>
+                    <span className="text-amber-700">
+                      {inboundSummary.pendingSyncCount} pending sheet sync
+                    </span>
+                  </>
+                )}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-3 shrink-0">
+              {onStartInboundDemo && isGoogleAuthed && Boolean(capabilities?.geminiConfigured) && (
+                <button
+                  type="button"
+                  onClick={onStartInboundDemo}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-zinc-700 hover:text-zinc-900 transition-colors whitespace-nowrap"
+                >
+                  <Mic className="h-3.5 w-3.5" />
+                  Test Inbound Demo
+                </button>
+              )}
+              {onOpenBookings && (
+                <button
+                  type="button"
+                  onClick={onOpenBookings}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-zinc-900 hover:text-zinc-700 transition-colors whitespace-nowrap"
+                >
+                  View Bookings
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {inboundSummary.recentBookings.length > 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {inboundSummary.recentBookings.slice(0, 3).map((booking) => (
+                <div
+                  key={booking.id}
+                  className="rounded-md border border-zinc-200/80 bg-zinc-50/70 px-3.5 py-2.5 text-xs space-y-1"
+                >
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="font-medium text-zinc-900 truncate">
+                      {booking.customerName}
+                    </span>
+                    <span className="font-medium text-emerald-700 shrink-0">
+                      {booking.bookingStatus}
+                    </span>
+                  </div>
+                  <div className="text-zinc-700 truncate" title={booking.equipmentItem}>
+                    {booking.equipmentItem}
+                  </div>
+                  <div className="font-mono text-[11px] text-zinc-500 tabular-nums truncate">
+                    {booking.preferredDateTime} · {booking.phone}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-xs text-zinc-500">
+              Customers calling your ExoPhone directly are handled automatically in Inbound Booking Mode, saved on the server even when this tab is closed, and synced to the Bookings sheet tab.
+            </p>
+          )}
+        </section>
+      )}
+
       {/* One-Click Group Calling Section */}
       <section
         aria-label="One-click group calling"
@@ -301,12 +485,12 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
           <label className="inline-flex items-center gap-2 text-xs text-zinc-600 cursor-pointer select-none">
             <input
               type="checkbox"
-              checked={includePreviouslyCalled}
+              checked={!includePreviouslyCalled}
               disabled={bulkRunning}
-              onChange={(e) => setIncludePreviouslyCalled(e.target.checked)}
+              onChange={(e) => setIncludePreviouslyCalled(!e.target.checked)}
               className="h-3.5 w-3.5 rounded border-zinc-300 text-zinc-900 focus:ring-zinc-900"
             />
-            <span>Include already-called members</span>
+            <span>Pending only (skip already-called)</span>
           </label>
         </div>
 
@@ -471,18 +655,55 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
         {sheetError && (
           <div
             role="alert"
-            className="rounded-md border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 leading-relaxed"
+            className="flex items-start justify-between gap-3 rounded-md border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 leading-relaxed"
           >
-            {sheetError}
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertCircle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+              <span className="break-words">{sheetError}</span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {isGoogleAuthed && spreadsheetUrlInput.trim() && !isSyncing && (
+                <button
+                  type="button"
+                  onClick={() => void onSyncSheet()}
+                  className="rounded border border-red-300 bg-white px-2 py-0.5 text-[11px] font-medium text-red-700 hover:bg-red-100/60 transition-colors whitespace-nowrap"
+                >
+                  Retry
+                </button>
+              )}
+              {onDismissSheetError && (
+                <button
+                  type="button"
+                  onClick={onDismissSheetError}
+                  aria-label="Dismiss sheet error"
+                  className="rounded p-0.5 text-red-500 hover:bg-red-100 hover:text-red-700 transition-colors"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
           </div>
         )}
 
         {callError && (
           <div
             role="alert"
-            className="rounded-md border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 leading-relaxed"
+            className="flex items-start justify-between gap-3 rounded-md border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 leading-relaxed"
           >
-            {callError}
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertCircle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+              <span className="break-words">{callError}</span>
+            </div>
+            {onDismissCallError && (
+              <button
+                type="button"
+                onClick={onDismissCallError}
+                aria-label="Dismiss call error"
+                className="rounded p-0.5 text-red-500 hover:bg-red-100 hover:text-red-700 transition-colors shrink-0"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         )}
 

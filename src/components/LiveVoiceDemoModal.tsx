@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Loader2, Mic, MicOff, PhoneOff, Send, Volume2 } from 'lucide-react';
+import { CheckCircle2, Loader2, Mic, MicOff, PhoneOff, Send, Volume2 } from 'lucide-react';
 import type {
+  CallDirection,
   CallHistoryEntry,
   CallTranscriptTurn,
   ConversationLanguage,
+  InboundBookingRecord,
   SheetCustomer,
 } from '../types/calling';
 import {
@@ -18,7 +20,10 @@ import { pollServerCallStatus } from '../services/googleSheetsClient';
 export interface ActiveVoiceDemoSession {
   callSid: string;
   ticket: string;
-  customer: SheetCustomer;
+  callDirection?: CallDirection;
+  customer: SheetCustomer | null;
+  callerName?: string;
+  callerPhone?: string;
   sheetTitle: string;
   sheetTab: string;
   language: ConversationLanguage;
@@ -28,7 +33,7 @@ export interface ActiveVoiceDemoSession {
 
 interface LiveVoiceDemoModalProps {
   session: ActiveVoiceDemoSession | null;
-  onFinished: (finalEntry: CallHistoryEntry, customer: SheetCustomer) => Promise<void>;
+  onFinished: (finalEntry: CallHistoryEntry, customer: SheetCustomer | null) => Promise<void>;
 }
 
 function formatTimer(seconds: number): string {
@@ -51,6 +56,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
   const [agentSpeaking, setAgentSpeaking] = useState<boolean>(false);
   const [elapsedSeconds, setElapsedSeconds] = useState<number>(0);
   const [transcript, setTranscript] = useState<CallTranscriptTurn[]>([]);
+  const [savedBooking, setSavedBooking] = useState<InboundBookingRecord | null>(null);
   const [typedReply, setTypedReply] = useState<string>('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -72,7 +78,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
 
   useEffect(() => {
     transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [transcript]);
+  }, [transcript, savedBooking]);
 
   const stopAllPlayback = () => {
     for (const src of activeSourcesRef.current) {
@@ -119,10 +125,15 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
   useEffect(() => {
     if (!session) return;
 
+    const isInbound = session.callDirection === 'inbound';
     endingRef.current = false;
     finishedCalledRef.current = false;
     setConnectionState('connecting');
-    setStatusNote('Connecting to Gemini Live voice...');
+    setStatusNote(
+      isInbound
+        ? 'Connecting to Inbound Booking AI voice...'
+        : 'Connecting to Gemini Live voice...'
+    );
     setMicAvailable(true);
     setIsMuted(false);
     isMutedRef.current = false;
@@ -130,6 +141,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
     setAgentSpeaking(false);
     setElapsedSeconds(0);
     setTranscript([]);
+    setSavedBooking(null);
     setTypedReply('');
     setErrorMessage(null);
 
@@ -146,16 +158,20 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
 
       let finalEntry = entryFromServer;
       if (!finalEntry) {
-        const polled = await pollServerCallStatus(session.callSid);
-        if (polled?.historyEntry) {
-          finalEntry = polled.historyEntry;
+        for (let attempt = 0; attempt < 8; attempt += 1) {
+          const polled = await pollServerCallStatus(session.callSid);
+          if (polled?.historyEntry) {
+            finalEntry = polled.historyEntry;
+            if (polled.terminal) break;
+          }
+          await new Promise((resolve) => window.setTimeout(resolve, 1500));
         }
       }
       const fallbackEntry: CallHistoryEntry = finalEntry || {
         ...session.initialEntry,
         status: 'Completed',
         durationSeconds: Math.max(1, Math.round((Date.now() - startedAt) / 1000)),
-        summary: 'Live voice demo completed.',
+        summary: isInbound ? 'Inbound booking demo completed.' : 'Live voice demo completed.',
       };
 
       await onFinished(fallbackEntry, session.customer);
@@ -267,11 +283,16 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
           data?: string;
           message?: string;
           transcript?: CallTranscriptTurn[];
+          booking?: InboundBookingRecord;
           historyEntry?: CallHistoryEntry;
         };
         if (msg.type === 'ready') {
           setConnectionState('live');
-          setStatusNote('Live AI voice connected — speak naturally');
+          setStatusNote(
+            isInbound
+              ? 'Inbound booking desk live — speak naturally as the calling customer'
+              : 'Live AI voice connected — speak naturally'
+          );
           void startMicCapture(ws);
         } else if (msg.type === 'audio' && typeof msg.data === 'string') {
           scheduleOutputChunk(msg.data);
@@ -279,6 +300,9 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
           stopAllPlayback();
         } else if (msg.type === 'transcript' && Array.isArray(msg.transcript)) {
           setTranscript(msg.transcript);
+        } else if (msg.type === 'booking_saved' && msg.booking) {
+          setSavedBooking(msg.booking);
+          setStatusNote('Booking confirmed & saved — AI speaking confirmation...');
         } else if (msg.type === 'ending') {
           if (!endingRef.current) {
             endingRef.current = true;
@@ -334,11 +358,24 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
 
   if (!session) return null;
 
+  const isInbound = session.callDirection === 'inbound';
+  const callerDisplayName =
+    savedBooking?.customerName ||
+    session.customer?.name ||
+    session.callerName ||
+    (isInbound ? 'Inbound Caller' : 'Customer');
+  const callerDisplayPhone =
+    session.customer?.normalizedPhone || session.callerPhone || session.initialEntry.phone;
+
   const handleEndCall = () => {
     if (endingRef.current) return;
     endingRef.current = true;
     setConnectionState('ending');
-    setStatusNote('Summarizing call & updating Google Sheet...');
+    setStatusNote(
+      isInbound
+        ? 'Saving booking details & call summary...'
+        : 'Summarizing call & updating Google Sheet...'
+    );
     cleanupAudioHardware();
 
     const ws = wsRef.current;
@@ -348,7 +385,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
         if (!finishedCalledRef.current && ws.readyState === WebSocket.OPEN) {
           ws.close();
         }
-      }, 6000);
+      }, 20000);
     } else if (!finishedCalledRef.current) {
       finishedCalledRef.current = true;
       void pollServerCallStatus(session.callSid).then((polled) =>
@@ -357,7 +394,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
             ...session.initialEntry,
             status: 'Completed',
             durationSeconds: elapsedSeconds,
-            summary: 'Live voice demo completed.',
+            summary: isInbound ? 'Inbound booking demo completed.' : 'Live voice demo completed.',
           },
           session.customer
         )
@@ -398,19 +435,25 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
                 id="live-voice-demo-title"
                 className="font-display text-sm font-semibold text-zinc-900 truncate"
               >
-                Live AI Voice Call · {session.customer.name || 'Customer'}
+                {isInbound
+                  ? `Inbound Booking Demo · ${callerDisplayName}`
+                  : `Live AI Voice Call · ${callerDisplayName}`}
               </h2>
             </div>
             <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-zinc-500">
               <span className="font-mono text-zinc-700 tabular-nums">
-                Row #{session.customer.rowNumber} · {session.customer.normalizedPhone}
+                {isInbound
+                  ? `Caller ${callerDisplayPhone}`
+                  : `Row #${session.customer?.rowNumber ?? 0} · ${callerDisplayPhone}`}
               </span>
               <span>
                 {session.language} · {session.voiceName}
               </span>
-              <span className="truncate">
-                {session.sheetTitle} ({session.sheetTab})
-              </span>
+              {session.sheetTitle && (
+                <span className="truncate">
+                  {session.sheetTitle} ({session.sheetTab})
+                </span>
+              )}
             </div>
           </div>
 
@@ -451,6 +494,31 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
           )}
         </div>
 
+        {/* Instant Booking Confirmation Strip (when save_inbound_booking fires) */}
+        {savedBooking && (
+          <div className="border-b border-emerald-200 bg-emerald-50 px-5 py-3 text-xs text-emerald-900 space-y-1">
+            <div className="flex items-center gap-1.5 font-semibold text-emerald-800">
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+              <span>Booking Saved ({savedBooking.bookingStatus})</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-0.5 text-emerald-900/90">
+              <div>
+                <span className="text-emerald-700">Customer:</span> {savedBooking.customerName}
+              </div>
+              <div>
+                <span className="text-emerald-700">Item:</span> {savedBooking.equipmentItem}
+              </div>
+              <div>
+                <span className="text-emerald-700">Details:</span> {savedBooking.detailsQuantity}
+              </div>
+              <div>
+                <span className="text-emerald-700">Preferred Slot:</span>{' '}
+                {savedBooking.preferredDateTime}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Live Transcript */}
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3 min-h-[220px] max-h-[340px]">
           {errorMessage && (
@@ -467,7 +535,9 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
                   : 'Listening for live conversation...'}
               </div>
               <p className="text-xs text-zinc-500 max-w-sm">
-                The AI agent greets the customer first in {session.language}. Speak into your microphone as the customer—or type a reply below—and the final summary will update your Google Sheet when you end the call.
+                {isInbound
+                  ? `The AI booking desk greets you first in ${session.language}. Share your name, equipment/service, quantity/details, and preferred date & time—once confirmed, the booking saves automatically.`
+                  : `The AI agent greets the customer first in ${session.language}. Speak into your microphone as the customer—or type a reply below—and the final summary will update your Google Sheet when you end the call.`}
               </p>
             </div>
           ) : (
@@ -480,7 +550,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
               >
                 <div className="flex items-center gap-2 text-[11px] text-zinc-400">
                   <span className="font-medium text-zinc-600">
-                    {turn.speaker === 'agent' ? 'AI Agent' : session.customer.name || 'Customer'}
+                    {turn.speaker === 'agent' ? 'AI Agent' : callerDisplayName}
                   </span>
                   <span className="font-mono tabular-nums">{turn.timestamp}</span>
                 </div>
@@ -499,7 +569,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
           <div ref={transcriptEndRef} />
         </div>
 
-        {/* Optional Customer Text Reply Bar (helpful in noisy demo rooms or without mic) */}
+        {/* Optional Customer Text Reply Bar */}
         <form
           onSubmit={handleSendTypedReply}
           className="border-t border-zinc-100 px-5 py-3 flex items-center gap-2 bg-white"
@@ -509,7 +579,11 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
             value={typedReply}
             onChange={(e) => setTypedReply(e.target.value)}
             disabled={connectionState !== 'live'}
-            placeholder="Optional: type a customer reply to test without microphone..."
+            placeholder={
+              isInbound
+                ? 'Optional: type as the inbound caller (name, equipment, quantity, preferred time)...'
+                : 'Optional: type a customer reply to test without microphone...'
+            }
             className="flex-1 rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-900 focus:outline-none disabled:bg-zinc-50"
           />
           <button
@@ -545,10 +619,17 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
             ) : (
               <PhoneOff className="h-3.5 w-3.5" />
             )}
-            {connectionState === 'ending' ? 'Saving to Sheet...' : 'End Call & Update Sheet'}
+            {connectionState === 'ending'
+              ? isInbound
+                ? 'Saving Booking...'
+                : 'Saving to Sheet...'
+              : isInbound
+                ? 'End Call & Save Booking'
+                : 'End Call & Update Sheet'}
           </button>
         </div>
       </div>
     </div>
   );
 };
+

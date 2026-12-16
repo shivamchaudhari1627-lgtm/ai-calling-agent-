@@ -52,8 +52,128 @@ export interface CallTranscriptTurn {
   timestamp: string;
 }
 
+export type InterestLevel = 'High' | 'Medium' | 'Low' | 'None';
+
+export interface EquipmentInterestItem {
+  category: string;
+  equipment: string;
+  notes?: string;
+}
+
+export interface CallInterestAnalysis {
+  interested: boolean;
+  interestLevel: InterestLevel;
+  interests: EquipmentInterestItem[];
+  summary: string;
+}
+
+export interface InterestedCustomerRecord {
+  id: string;
+  sheetRowNumber: number;
+  timestamp: string;
+  customerName: string;
+  phone: string;
+  email: string;
+  company: string;
+  location: string;
+  category: string;
+  equipment: string;
+  interestLevel: Exclude<InterestLevel, 'None'>;
+  summary: string;
+  callSid: string;
+  sourceRowNumber: number | null;
+}
+
+export interface EquipmentCategoryStat {
+  category: string;
+  interestedCount: number;
+  entryCount: number;
+  sharePercentage: number;
+  customerRatioPercentage: number;
+  highIntentCount: number;
+  equipments: Array<{
+    name: string;
+    count: number;
+    percentage: number;
+  }>;
+}
+
+export interface EquipmentInterestAnalytics {
+  totalInterestEntries: number;
+  uniqueInterestedCustomers: number;
+  highIntentCustomers: number;
+  highIntentPercentage: number;
+  conversionPercentage: number | null;
+  totalCategories: number;
+  topCategory: {
+    category: string;
+    sharePercentage: number;
+    interestedCount: number;
+  } | null;
+  categories: EquipmentCategoryStat[];
+}
+
+export interface InterestedSheetSyncResult {
+  spreadsheetId: string;
+  spreadsheetTitle: string;
+  sheetTab: string;
+  sheetGid: number | null;
+  sheetExists: boolean;
+  records: InterestedCustomerRecord[];
+  analytics: EquipmentInterestAnalytics;
+  syncedAt: string;
+}
+
+export type CallDirection = 'outbound' | 'inbound';
+
+export type BookingStatus = 'Confirmed' | 'Pending' | 'Follow-up' | 'Cancelled';
+
+export interface InboundBookingDetails {
+  bookingId: string;
+  customerName: string;
+  phone: string;
+  equipmentItem: string;
+  detailsQuantity: string;
+  preferredDateTime: string;
+  bookingStatus: BookingStatus;
+  notes?: string;
+  createdAt: string;
+}
+
+export interface InboundBookingRecord {
+  id: string;
+  callSid: string;
+  timestamp: string;
+  customerName: string;
+  phone: string;
+  equipmentItem: string;
+  detailsQuantity: string;
+  preferredDateTime: string;
+  bookingStatus: BookingStatus;
+  summary: string;
+  sheetSynced: boolean;
+  sheetRowNumber: number | null;
+  source: 'server' | 'sheet' | 'merged';
+}
+
+export interface BookingsSheetSyncResult {
+  spreadsheetId: string | null;
+  spreadsheetTitle: string | null;
+  sheetTab: string;
+  sheetGid: number | null;
+  sheetExists: boolean;
+  bookings: InboundBookingRecord[];
+  totalInboundCalls: number;
+  confirmedBookings: number;
+  syncedToSheetCount: number;
+  pendingSyncCount: number;
+  syncedNewCount?: number;
+  syncedAt: string;
+}
+
 export interface CallHistoryEntry {
   callSid: string;
+  callDirection?: CallDirection;
   rowNumber: number;
   customerName: string;
   phone: string;
@@ -67,6 +187,10 @@ export interface CallHistoryEntry {
   summary: string;
   transcript: CallTranscriptTurn[];
   sheetSynced: boolean;
+  interestedSheetSynced?: boolean;
+  interestAnalysis?: CallInterestAnalysis | null;
+  bookingDetails?: InboundBookingDetails | null;
+  bookingSheetSynced?: boolean;
   error: string | null;
 }
 
@@ -74,6 +198,8 @@ export interface AgentConfig {
   language: ConversationLanguage;
   voiceName: string;
   systemPrompt: string;
+  inboundGreeting: string;
+  inboundPrompt: string;
   gapSeconds: number;
   respectDndColumn: boolean;
   autoSyncIntervalSeconds: number; // 0 = manual only
