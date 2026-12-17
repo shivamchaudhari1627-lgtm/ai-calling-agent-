@@ -292,7 +292,7 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
                 </dd>
               </div>
               <div className="flex items-center justify-between gap-4">
-                <dt className="text-zinc-500">Gemini Live Voice API</dt>
+                <dt className="text-zinc-500">Gemma 4 AI &amp; STT/TTS</dt>
                 <dd
                   className={
                     capabilities?.geminiConfigured

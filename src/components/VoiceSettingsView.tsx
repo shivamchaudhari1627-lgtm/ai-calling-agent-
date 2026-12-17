@@ -264,7 +264,7 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                     className="inline-flex items-center gap-1 text-xs font-medium text-zinc-600 hover:text-zinc-900"
                   >
                     <RotateCcw className="h-3 w-3" />
-                    Reset {config.language} default
+                    Reset Parul {config.language} default
                   </button>
                 </div>
                 <textarea
@@ -274,6 +274,9 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                   onChange={(e) => onUpdateConfig({ systemPrompt: e.target.value })}
                   className="w-full min-h-[200px] rounded-md border border-zinc-300 bg-white px-3.5 py-2.5 text-sm leading-relaxed text-zinc-800 focus:border-zinc-900 focus:outline-none"
                 />
+                <p className="text-[11px] text-zinc-500 leading-relaxed">
+                  Automatically uses the verified student name and sheet details from each Google Sheet row (supports <span className="font-mono text-zinc-700">{'{name}'}</span> or <span className="font-mono text-zinc-700">[Student Name]</span> placeholders), asks one question at a time, avoids repetition, and never fabricates university fees or stats.
+                </p>
               </div>
             ) : (
               <div className="space-y-4">
@@ -353,7 +356,7 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                 Interactive Browser Voice Demo
               </h2>
               <p className="mt-1 text-xs text-zinc-500">
-                Test both Outbound Campaign calls and Inbound Booking calls live with Gemini voice before dialing customers.
+                Test both Outbound Campaign calls and Inbound Booking calls live with Gemma 4 voice before dialing customers.
               </p>
             </div>
 
@@ -565,7 +568,7 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                 </dd>
               </div>
               <div className="flex items-center justify-between gap-4">
-                <dt className="text-zinc-500">Gemini Voice AI Key</dt>
+                <dt className="text-zinc-500">Gemma 4 AI &amp; STT/TTS</dt>
                 <dd
                   className={
                     capabilities?.geminiConfigured

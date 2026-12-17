@@ -4,6 +4,7 @@ import {
   FileSpreadsheet,
   History,
   Menu,
+  MessageSquare,
   Mic,
   PhoneIncoming,
   RefreshCw,
@@ -21,10 +22,13 @@ import type {
   ServerCapabilities,
   SheetColumnMap,
   SheetCustomer,
+  WhatsAppAutomationConfig,
+  WhatsAppStatusResponse,
 } from './types/calling';
 import {
   extractSpreadsheetId,
   getDefaultPromptForLanguage,
+  isLegacyGenericOutboundPrompt,
 } from './utils/sheetSchema';
 import {
   BOOKINGS_SHEET_TAB_NAME,
@@ -38,10 +42,12 @@ import {
 import {
   ensureInterestedCustomersSheet,
   ensureSheetsAccessToken,
+  draftWhatsAppTemplate,
   fetchInboundServerConfig,
   fetchServerBookings,
   fetchServerCallHistory,
   fetchServerCapabilities,
+  fetchWhatsAppStatus,
   getCachedSheetsAccessToken,
   getSignedInUserEmail,
   initGoogleSheetsAuth,
@@ -49,8 +55,12 @@ import {
   pollServerCallStatus,
   recordCallInterestToSheet,
   saveInboundServerConfig,
+  saveWhatsAppConfig,
+  sendBulkWhatsApp,
+  sendSingleWhatsApp,
   signInWithGoogleSheets,
   signOutGoogleSheets,
+  stopBulkWhatsApp,
   syncBookingsSheet,
   syncConnectedSheet,
   syncInterestedCustomersSheet,
@@ -84,8 +94,9 @@ import { InterestAnalyticsView } from './components/InterestAnalyticsView';
 import { CallHistoryView } from './components/CallHistoryView';
 import { VoiceSettingsView } from './components/VoiceSettingsView';
 import { SheetSettingsView } from './components/SheetSettingsView';
+import { WhatsAppView } from './components/WhatsAppView';
 
-type NavTab = 'customers' | 'bookings' | 'analytics' | 'history' | 'voice' | 'sheet';
+type NavTab = 'customers' | 'whatsapp' | 'bookings' | 'analytics' | 'history' | 'voice' | 'sheet';
 
 const PREFS_STORAGE_KEY = 'vaanidial_preferences_v2';
 
@@ -118,12 +129,19 @@ function loadPreferences(): SavedPrefs {
     }
     const parsed = JSON.parse(raw) as Partial<SavedPrefs>;
     const mergedLang = parsed.agentConfig?.language || DEFAULT_AGENT_CONFIG.language;
+    const savedOutboundPrompt =
+      typeof parsed.agentConfig?.systemPrompt === 'string' ? parsed.agentConfig.systemPrompt : '';
+    const resolvedOutboundPrompt =
+      !savedOutboundPrompt.trim() || isLegacyGenericOutboundPrompt(savedOutboundPrompt)
+        ? getDefaultPromptForLanguage(mergedLang)
+        : savedOutboundPrompt;
     return {
       spreadsheetUrl: typeof parsed.spreadsheetUrl === 'string' ? parsed.spreadsheetUrl : '',
       sheetTab: typeof parsed.sheetTab === 'string' ? parsed.sheetTab : '',
       agentConfig: {
         ...DEFAULT_AGENT_CONFIG,
         ...(parsed.agentConfig || {}),
+        systemPrompt: resolvedOutboundPrompt,
         inboundGreeting:
           typeof parsed.agentConfig?.inboundGreeting === 'string' &&
           parsed.agentConfig.inboundGreeting.trim()
@@ -147,6 +165,7 @@ function loadPreferences(): SavedPrefs {
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'customers', label: 'Customers', icon: Users },
+  { id: 'whatsapp', label: 'WhatsApp Auto', icon: MessageSquare },
   { id: 'bookings', label: 'Inbound Bookings', icon: PhoneIncoming },
   { id: 'analytics', label: 'Interest Analytics', icon: BarChart3 },
   { id: 'history', label: 'Call History', icon: History },
@@ -220,6 +239,11 @@ export default function App() {
   const [inboundConfigSavedAt, setInboundConfigSavedAt] = useState<string | null>(null);
   const inboundConfigHydratedRef = useRef(false);
 
+  // WhatsApp Auto-Messaging status, templates & logs
+  const [whatsappStatus, setWhatsappStatus] = useState<WhatsAppStatusResponse | null>(null);
+  const [isLoadingWhatsapp, setIsLoadingWhatsapp] = useState(false);
+  const [preselectedWhatsAppPhone, setPreselectedWhatsAppPhone] = useState<string | null>(null);
+
   // Always derive percentage analytics live from synced sheet rows + live customer list count
   const interestedAnalytics = useMemo<EquipmentInterestAnalytics>(
     () =>
@@ -275,12 +299,29 @@ export default function App() {
         setCapabilities({
           geminiConfigured: Boolean(data.geminiConfigured),
           exotel: data.exotel,
+          whatsapp: data.whatsapp,
         });
       }
     } catch {
       // non-fatal
     }
   }, []);
+
+  const handleRefreshWhatsAppStatus = useCallback(async () => {
+    if (!googleUserEmail) {
+      setWhatsappStatus(null);
+      return;
+    }
+    setIsLoadingWhatsapp(true);
+    try {
+      const status = await fetchWhatsAppStatus();
+      if (status) setWhatsappStatus(status);
+    } catch {
+      // non-fatal
+    } finally {
+      setIsLoadingWhatsapp(false);
+    }
+  }, [googleUserEmail]);
 
   const applyBookingsResult = useCallback(
     (result: BookingsSheetSyncResult, preserveSheetMeta: boolean = false) => {
@@ -374,6 +415,7 @@ export default function App() {
     if (googleUserEmail) {
       void fetchCallHistory();
       void handleRefreshServerBookings();
+      void handleRefreshWhatsAppStatus();
       if (!inboundConfigHydratedRef.current) {
         inboundConfigHydratedRef.current = true;
         void fetchInboundServerConfig().then((srvCfg) => {
@@ -387,6 +429,7 @@ export default function App() {
       }
     } else {
       setCallHistory([]);
+      setWhatsappStatus(null);
       inboundConfigHydratedRef.current = false;
     }
   }, [
@@ -395,6 +438,7 @@ export default function App() {
     refreshCapabilities,
     fetchCallHistory,
     handleRefreshServerBookings,
+    handleRefreshWhatsAppStatus,
   ]);
 
   // Auto-sync editable Inbound Greeting & Booking Instructions to server for direct ExoPhone calls
@@ -608,6 +652,13 @@ export default function App() {
 
     void openRealtimeEventStream((event) => {
       if (disposed) return;
+      if (event.type === 'whatsapp_updated') {
+        void handleRefreshWhatsAppStatus();
+        return;
+      }
+      if (event.type === 'call_finalized') {
+        void handleRefreshWhatsAppStatus();
+      }
       void fetchCallHistory();
       const targetSheetId = event.spreadsheetId || connectedSpreadsheetId;
 
@@ -666,6 +717,7 @@ export default function App() {
     handleSyncInterestedSheet,
     handleSyncBookings,
     handleRefreshServerBookings,
+    handleRefreshWhatsAppStatus,
   ]);
 
   // Automatic periodic sync while a sheet is connected (paused during active bulk batches)
@@ -1414,13 +1466,15 @@ export default function App() {
             const badgeCount =
               item.id === 'customers'
                 ? customers.length
-                : item.id === 'bookings'
-                  ? inboundBookings.length
-                  : item.id === 'analytics'
-                    ? interestedAnalytics.uniqueInterestedCustomers
-                    : item.id === 'history'
-                      ? callHistory.length
-                      : null;
+                : item.id === 'whatsapp'
+                  ? whatsappStatus?.stats.totalSent ?? 0
+                  : item.id === 'bookings'
+                    ? inboundBookings.length
+                    : item.id === 'analytics'
+                      ? interestedAnalytics.uniqueInterestedCustomers
+                      : item.id === 'history'
+                        ? callHistory.length
+                        : null;
             return (
               <button
                 key={item.id}
@@ -1627,6 +1681,47 @@ export default function App() {
               }}
               onOpenBookings={() => setActiveTab('bookings')}
               onStartInboundDemo={() => void startInboundBookingDemo()}
+              onOpenWhatsAppAll={() => {
+                setPreselectedWhatsAppPhone(null);
+                setActiveTab('whatsapp');
+              }}
+              onOpenWhatsAppSingle={(customer) => {
+                setPreselectedWhatsAppPhone(customer.normalizedPhone || customer.phone);
+                setActiveTab('whatsapp');
+              }}
+            />
+          )}
+
+          {activeTab === 'whatsapp' && (
+            <WhatsAppView
+              customers={customers}
+              interestedRecords={interestedRecords}
+              callHistory={callHistory}
+              connectedSheetTitle={connectedSheetTitle}
+              isGoogleAuthed={Boolean(googleUserEmail)}
+              defaultLanguage={agentConfig.language}
+              whatsappStatus={whatsappStatus}
+              isLoadingStatus={isLoadingWhatsapp}
+              preselectedPhone={preselectedWhatsAppPhone}
+              onClearPreselectedPhone={() => setPreselectedWhatsAppPhone(null)}
+              onSaveConfig={async (nextCfg: Partial<WhatsAppAutomationConfig>) => {
+                const updated = await saveWhatsAppConfig(nextCfg);
+                setWhatsappStatus(updated);
+              }}
+              onDraftTemplate={(params) => draftWhatsAppTemplate(params)}
+              onSendBulk={async (params) => {
+                const res = await sendBulkWhatsApp(params);
+                setWhatsappStatus(res.snapshot);
+                return res;
+              }}
+              onStopBulk={() => stopBulkWhatsApp()}
+              onSendSingle={async (params) => {
+                const res = await sendSingleWhatsApp(params);
+                setWhatsappStatus(res.snapshot);
+                return res;
+              }}
+              onGoogleSignIn={handleGoogleSignIn}
+              onGoToSheetSettings={() => setActiveTab('sheet')}
             />
           )}
 

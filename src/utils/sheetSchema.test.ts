@@ -208,3 +208,43 @@ test('isActiveCallRecordStale expires abandoned voice demos and stuck Exotel cal
   );
 });
 
+test('detectSheetColumns prioritizes Student Name over Father/School/Course Name columns', () => {
+  const cols = detectSheetColumns([
+    'Father Name',
+    'School Name',
+    'Course Name',
+    'Student Name',
+    'Phone Number',
+    'City',
+    '12th Stream',
+  ]);
+  assert.equal(cols.nameIndex, 3);
+  assert.equal(cols.phoneIndex, 4);
+  assert.equal(cols.locationIndex, 5);
+
+  const parsed = parseSheetValuesToCustomers([
+    ['Father Name', 'School Name', 'Course Name', 'Student Name', 'Phone Number', 'City', '12th Stream'],
+    ['Mahesh Sharma', 'DPS Vadodara', 'B.Tech CS', 'Aarav Sharma', '9820411209', 'Vadodara', 'PCM'],
+    ['Rajesh Patel', 'Navrachna', 'BBA', 'Sneha Patel', '9811294830', 'Surat', 'Commerce'],
+  ]);
+
+  assert.equal(parsed.customers.length, 2);
+  assert.equal(parsed.customers[0].name, 'Aarav Sharma');
+  assert.equal(parsed.customers[0].extraFields['Course Name'], 'B.Tech CS');
+  assert.equal(parsed.customers[0].extraFields['12th Stream'], 'PCM');
+  assert.equal(parsed.customers[1].name, 'Sneha Patel');
+});
+
+test('parseSheetValuesToCustomers combines First Name, Middle Name, and Last Name columns', () => {
+  const parsed = parseSheetValuesToCustomers([
+    ['First Name', 'Middle Name', 'Last Name', 'Mobile', 'Course Interest'],
+    ['Rohan', 'Kumar', 'Deshmukh', '9876543210', 'AI & Data Science'],
+    ['Priya', '', 'Nair', '9820098200', 'B.Pharm'],
+  ]);
+
+  assert.equal(parsed.customers[0].name, 'Rohan Kumar Deshmukh');
+  assert.equal(parsed.customers[1].name, 'Priya Nair');
+  assert.equal(parsed.customers[0].extraFields['Course Interest'], 'AI & Data Science');
+});
+
+

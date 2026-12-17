@@ -6,16 +6,18 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
+import { Type } from '@google/genai';
+import type { FunctionDeclaration } from '@google/genai';
 import {
-  GoogleGenAI,
-  Modality,
-  ThinkingLevel,
-  Type,
-} from '@google/genai';
-import type {
-  FunctionDeclaration,
-  LiveServerMessage,
-} from '@google/genai';
+  generateGemmaJson,
+  getGemmaRuntimeConfig,
+} from './src/services/gemmaClient.ts';
+import { GemmaVoiceSession } from './src/services/gemmaVoiceSession.ts';
+import {
+  getWhatsAppGatewayStatus,
+  sendWhatsAppMessage,
+} from './src/services/whatsappClient.ts';
+import { computeExponentialJitterDelayMs } from './src/utils/gemmaVoicePipeline.ts';
 import {
   buildExotelFlowUrl,
   cleanEnvValue,
@@ -79,6 +81,18 @@ import {
   parseBookingsSheetValues,
   sanitizeInboundBookingPayload,
 } from './src/utils/inboundBookings.ts';
+import {
+  buildOutboundCounsellingSystemInstruction,
+  buildOutboundFallbackGreetingText,
+  buildOutboundGreetingPrompt,
+  resolveVerifiedStudentName,
+} from './src/utils/counsellingPrompt.ts';
+import {
+  buildDefaultWhatsAppConfig,
+  normalizeWhatsAppDigits,
+  renderWhatsAppMessage,
+  resolvePostCallWhatsAppTrigger,
+} from './src/utils/whatsapp.ts';
 import type {
   BookingStatus,
   BookingsSheetSyncResult,
@@ -92,6 +106,10 @@ import type {
   InboundBookingRecord,
   InterestedSheetSyncResult,
   SheetCustomer,
+  WhatsAppAutomationConfig,
+  WhatsAppLogEntry,
+  WhatsAppStatusResponse,
+  WhatsAppTriggerSource,
 } from './src/types/calling.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -99,20 +117,7 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
-});
-
-const liveAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
-});
+// All LLM & Voice (STT -> Gemma 4 -> TTS) operations run through src/services/gemmaClient.ts
 
 const DEFAULT_EXOTEL_APP_ID = '1420128';
 const DEFAULT_EXOTEL_CALLER_ID = '09513886363';
@@ -209,6 +214,7 @@ interface InternalCallRecord extends CallHistoryEntry {
   sheetTab: string;
   email: string;
   location: string;
+  extraFields?: Record<string, string>;
   subdomain: string;
   callDirection: CallDirection;
   exotelAuthHeader?: string;
@@ -225,6 +231,7 @@ interface InternalCallRecord extends CallHistoryEntry {
   bookingDetails: InboundBookingDetails | null;
   bookingSheetSynced: boolean;
   summaryFallback?: boolean;
+  whatsappAutoSent?: boolean;
   finalizingPromise?: Promise<void> | null;
 }
 
@@ -242,6 +249,7 @@ interface StoredInboundBooking extends InboundBookingRecord {
 
 const DATA_DIR = path.resolve(__dirname, '.vaanidial-data');
 const INBOUND_STORE_PATH = path.join(DATA_DIR, 'inbound-store.json');
+const WHATSAPP_STORE_PATH = path.join(DATA_DIR, 'whatsapp-store.json');
 
 let inboundAgentConfig: PersistedInboundConfig = {
   language: 'Hinglish',
@@ -250,6 +258,10 @@ let inboundAgentConfig: PersistedInboundConfig = {
   inboundPrompt: getDefaultInboundPromptForLanguage('Hinglish'),
   updatedAt: new Date().toISOString(),
 };
+
+let whatsappAutoConfig: WhatsAppAutomationConfig = buildDefaultWhatsAppConfig('Hinglish');
+const whatsappLogs: WhatsAppLogEntry[] = [];
+const activeWhatsappBatches = new Map<string, AbortController>();
 
 const callRecords = new Map<string, InternalCallRecord>();
 const inboundBookingsById = new Map<string, StoredInboundBooking>();
@@ -368,6 +380,132 @@ function saveInboundStore(): void {
       }`
     );
   }
+}
+
+function loadWhatsAppStore(): void {
+  try {
+    if (!fs.existsSync(WHATSAPP_STORE_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(WHATSAPP_STORE_PATH, 'utf8')) as {
+      config?: Partial<WhatsAppAutomationConfig>;
+      logs?: WhatsAppLogEntry[];
+    };
+    const defaults = buildDefaultWhatsAppConfig(inboundAgentConfig.language);
+    if (raw.config && typeof raw.config === 'object') {
+      whatsappAutoConfig = {
+        autoSendAfterCall: Boolean(raw.config.autoSendAfterCall),
+        sendOnCompleted: raw.config.sendOnCompleted ?? defaults.sendOnCompleted,
+        sendOnMissed: raw.config.sendOnMissed ?? defaults.sendOnMissed,
+        sendOnInterested: raw.config.sendOnInterested ?? defaults.sendOnInterested,
+        sendOnInboundBooking: raw.config.sendOnInboundBooking ?? defaults.sendOnInboundBooking,
+        respectDndColumn: raw.config.respectDndColumn ?? defaults.respectDndColumn,
+        delayBetweenMessagesMs:
+          typeof raw.config.delayBetweenMessagesMs === 'number' &&
+          Number.isFinite(raw.config.delayBetweenMessagesMs)
+            ? Math.max(300, Math.min(10000, Math.round(raw.config.delayBetweenMessagesMs)))
+            : defaults.delayBetweenMessagesMs,
+        useApprovedTemplate: Boolean(raw.config.useApprovedTemplate),
+        templateName:
+          typeof raw.config.templateName === 'string'
+            ? raw.config.templateName.trim().slice(0, 120)
+            : '',
+        templateLanguageCode:
+          typeof raw.config.templateLanguageCode === 'string' && raw.config.templateLanguageCode.trim()
+            ? raw.config.templateLanguageCode.trim().slice(0, 16)
+            : defaults.templateLanguageCode,
+        bulkTemplateText:
+          typeof raw.config.bulkTemplateText === 'string' && raw.config.bulkTemplateText.trim()
+            ? raw.config.bulkTemplateText.trim().slice(0, 2000)
+            : defaults.bulkTemplateText,
+        completedCallTemplate:
+          typeof raw.config.completedCallTemplate === 'string' && raw.config.completedCallTemplate.trim()
+            ? raw.config.completedCallTemplate.trim().slice(0, 2000)
+            : defaults.completedCallTemplate,
+        missedCallTemplate:
+          typeof raw.config.missedCallTemplate === 'string' && raw.config.missedCallTemplate.trim()
+            ? raw.config.missedCallTemplate.trim().slice(0, 2000)
+            : defaults.missedCallTemplate,
+        bookingConfirmTemplate:
+          typeof raw.config.bookingConfirmTemplate === 'string' && raw.config.bookingConfirmTemplate.trim()
+            ? raw.config.bookingConfirmTemplate.trim().slice(0, 2000)
+            : defaults.bookingConfirmTemplate,
+        updatedAt:
+          typeof raw.config.updatedAt === 'string' ? raw.config.updatedAt : defaults.updatedAt,
+      };
+    }
+    if (Array.isArray(raw.logs)) {
+      for (const entry of raw.logs.slice(0, 400)) {
+        if (!entry || typeof entry.id !== 'string' || typeof entry.phone !== 'string') continue;
+        whatsappLogs.push(entry);
+      }
+    }
+  } catch (err) {
+    console.warn(
+      `[WhatsApp Store] Could not load persisted WhatsApp store: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+}
+
+function saveWhatsAppStore(): void {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const tmpPath = `${WHATSAPP_STORE_PATH}.tmp`;
+    fs.writeFileSync(
+      tmpPath,
+      JSON.stringify(
+        {
+          config: whatsappAutoConfig,
+          logs: whatsappLogs.slice(0, 400),
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+    fs.renameSync(tmpPath, WHATSAPP_STORE_PATH);
+  } catch (err) {
+    console.warn(
+      `[WhatsApp Store] Could not persist WhatsApp store: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+}
+
+function recordWhatsAppLog(entry: WhatsAppLogEntry): void {
+  whatsappLogs.unshift(entry);
+  if (whatsappLogs.length > 400) {
+    whatsappLogs.length = 400;
+  }
+  saveWhatsAppStore();
+}
+
+function buildWhatsAppStatusSnapshot(): WhatsAppStatusResponse {
+  const gw = getWhatsAppGatewayStatus();
+  let totalSent = 0;
+  let totalFailed = 0;
+  let postCallSent = 0;
+  for (const log of whatsappLogs) {
+    if (log.status === 'sent' || log.status === 'manual-link') {
+      totalSent += 1;
+      if (log.trigger !== 'bulk-campaign') postCallSent += 1;
+    } else if (log.status === 'failed') {
+      totalFailed += 1;
+    }
+  }
+  return {
+    configured: gw.configured,
+    provider: gw.provider,
+    senderDisplay: gw.senderDisplay,
+    config: whatsappAutoConfig,
+    logs: whatsappLogs.slice(0, 150),
+    stats: {
+      totalSent,
+      totalFailed,
+      postCallSent,
+    },
+  };
 }
 
 function broadcastOwnerEvent(
@@ -832,24 +970,67 @@ async function fetchGoogleSheetsJson<T>(
   accessToken: string,
   init: RequestInit = {}
 ): Promise<T> {
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-      ...(init.headers || {}),
-    },
-  });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const msg =
-      body?.error?.message ||
-      `Google Sheets API rejected the request (HTTP ${res.status}).`;
-    const err = new Error(msg) as Error & { statusCode?: number };
-    err.statusCode = res.status;
-    throw err;
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const startMs = Date.now();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    try {
+      const res = await fetch(url, {
+        ...init,
+        signal: controller.signal,
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+          ...(init.headers || {}),
+        },
+      });
+      const body = await res.json().catch(() => ({}));
+      if (res.ok) {
+        return body as T;
+      }
+
+      const msg =
+        body?.error?.message ||
+        `Google Sheets API rejected the request (HTTP ${res.status}).`;
+      const err = new Error(msg) as Error & { statusCode?: number };
+      err.statusCode = res.status;
+
+      const retryable = res.status === 429 || res.status >= 500;
+      if (retryable && attempt < 2) {
+        const delayMs = computeExponentialJitterDelayMs(attempt, {
+          baseDelayMs: 450,
+          maxDelayMs: 2500,
+        });
+        console.warn(
+          `[Google Sheets] Transient HTTP ${res.status} (attempt=${attempt + 1}/3 latencyMs=${Date.now() - startMs}), retrying in ${delayMs}ms...`
+        );
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      throw err;
+    } catch (err) {
+      lastErr = err;
+      const statusCode = (err as { statusCode?: number }).statusCode;
+      const nonRetryableClient = typeof statusCode === 'number' && statusCode >= 400 && statusCode < 500 && statusCode !== 429;
+      if (nonRetryableClient || attempt >= 2) {
+        throw err;
+      }
+      const delayMs = computeExponentialJitterDelayMs(attempt, {
+        baseDelayMs: 450,
+        maxDelayMs: 2500,
+      });
+      console.warn(
+        `[Google Sheets] Network/timeout error (attempt=${attempt + 1}/3 latencyMs=${Date.now() - startMs}), retrying in ${delayMs}ms: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    } finally {
+      clearTimeout(timer);
+    }
   }
-  return body as T;
+  throw lastErr;
 }
 
 async function syncLiveGoogleSheet(
@@ -1706,7 +1887,7 @@ async function summarizeCallTranscript(record: InternalCallRecord): Promise<{
     };
   }
 
-  if (!process.env.GEMINI_API_KEY) {
+  if (!getGemmaRuntimeConfig().llmConfigured) {
     const summary = `Conversation recorded (${record.transcript.length} turns).`;
     return {
       status: record.status === 'Calling' ? 'Completed' : record.status,
@@ -1764,18 +1945,9 @@ Rules:
       required: ['status', 'summary', 'bookingCaptured'],
     };
 
+    const analysisStartMs = Date.now();
     try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: inboundPrompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: inboundSchema,
-        },
-      });
-
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+      const parsed = await generateGemmaJson<{
         status?: CallStatus;
         summary?: string;
         bookingCaptured?: boolean;
@@ -1784,7 +1956,14 @@ Rules:
         detailsOrQuantity?: string;
         preferredDateTime?: string;
         bookingStatus?: BookingStatus;
-      };
+      }>({
+        prompt: inboundPrompt,
+        schema: inboundSchema,
+        contextLabel: `inbound_analysis_${record.callSid}`,
+      });
+      console.log(
+        `[Call Analysis] direction=inbound callSid=${record.callSid} latencyMs=${Date.now() - analysisStartMs} bookingCaptured=${Boolean(parsed.bookingCaptured || record.bookingDetails)} fallbackTriggered=false`
+      );
 
       const summary = (parsed.summary || '').trim() || 'Inbound call completed.';
       if (record.bookingDetails) {
@@ -1848,12 +2027,12 @@ Rules:
     }
   }
 
-  const prompt = `Analyze this entire outbound sales/support phone conversation (which may be in English, Hindi, or Hinglish) and extract:
+  const prompt = `Analyze this entire outbound sales, admission counselling, or support phone conversation (which may be in English, Hindi, or Hinglish) and extract:
 1. Final call status.
-2. Concise 1-2 sentence English summary.
-3. Whether the customer expressed genuine interest in any equipment/products/machines, and if so, categorize every specific equipment item they showed interest in.
+2. Concise 1-2 sentence English summary (mention student/customer interest, recommended courses or items, and next steps if discussed).
+3. Whether the customer/student expressed genuine interest in any equipment/products/machines OR academic courses/programs, and if so, categorize every specific item or course they showed interest in.
 
-Customer: ${record.customerName} (${record.company || 'N/A'})
+Customer / Student: ${record.customerName} (${record.company || 'N/A'})
 Language: ${record.language}
 Telephony Status: ${record.status}
 
@@ -1862,13 +2041,13 @@ ${transcriptText}
 
 Rules:
 - status must be one of: "Completed", "No Answer", "Busy", "Failed".
-- Set interested = true if the customer showed genuine interest — including asking for pricing, quote, brochure, demo, specs, availability, purchase, WhatsApp/email details, callback for product details, OR agreeing/saying yes ("haan", "chahiye", "details bhejo", "interested hoon", "send info") to equipment/products that the AI Agent pitched during the call.
-- If the customer explicitly declined, said not interested, wrong number, or only said busy without product interest, set interested = false, interestLevel = "None", and interests = [].
-- IMPORTANT: Whenever interested = true, ALWAYS return at least one item in "interests". Look at BOTH what the customer asked for AND what specific equipment/product the AI Agent discussed that the customer expressed interest in.
-- Group each equipment under a clean, consistent Title Case equipment category (for example: "Cardio Equipment", "Strength Equipment", "Free Weights", "Heavy Machinery", "Construction Equipment", "Medical Equipment", "Kitchen Equipment", "Solar & Power", "Agricultural Machinery", "Audio & Lighting", "Power Tools", "IT & Networking", "CCTV & Security", etc. — use the natural industry category that best fits the conversation).
-- Put the exact specific equipment name(s) in "equipment" (e.g. "Commercial Treadmill, Spin Bike", "Hydraulic Excavator", "3kW Solar Inverter").
-- Put brief requirement details (quantity, budget, timeline) in "notes" if mentioned, otherwise empty string.
-- Set interestLevel to "High" (ready to buy / wants quote or demo / gave requirements), "Medium" (curious / wants details or callback), "Low" (mild interest / future consideration), or "None" (not interested).`;
+- Set interested = true if the customer/student showed genuine interest — including asking for pricing, fees, brochure, cutoff, scholarship, demo, counselling, admission details, purchase, WhatsApp/email details, callback, OR agreeing/saying yes ("haan", "chahiye", "details bhejo", "interested hoon", "send info") to courses/programs or equipment/products discussed during the call.
+- If the caller explicitly declined, said not interested, wrong number, or only said busy without interest, set interested = false, interestLevel = "None", and interests = [].
+- IMPORTANT: Whenever interested = true, ALWAYS return at least one item in "interests". Look at BOTH what the caller asked for AND what specific course/program or equipment/product the AI Agent discussed that the caller expressed interest in.
+- Group each item under a clean, consistent Title Case category (for example, for university admissions: "Engineering & Technology", "Management & Commerce", "Computer Applications", "Medical & Pharmacy", "Design & Arts", "Law", "Nursing & Paramedical", "Applied Sciences"; or for equipment: "Cardio Equipment", "Strength Equipment", "Free Weights", "Heavy Machinery", "Construction Equipment", "Medical Equipment", "Kitchen Equipment", "Solar & Power", "Agricultural Machinery", "Audio & Lighting", "Power Tools", "IT & Networking", "CCTV & Security").
+- Put the exact specific course or equipment name(s) in "equipment" (e.g. "B.Tech Computer Science, B.Tech AI", "MBA Finance", "Commercial Treadmill").
+- Put brief requirement details (12th stream, preferred intake, quantity, budget, timeline) in "notes" if mentioned, otherwise empty string.
+- Set interestLevel to "High" (ready to apply/buy / wants brochure, fee structure, quote, or demo / shared requirements), "Medium" (curious / wants details or callback), "Low" (mild interest / future consideration), or "None" (not interested).`;
 
   const responseSchema = {
     type: Type.OBJECT,
@@ -1899,72 +2078,65 @@ Rules:
     required: ['status', 'summary', 'interested', 'interestLevel', 'interests'],
   };
 
-  let lastErr: unknown = null;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema,
-        },
-      });
+  const analysisStartMs = Date.now();
+  try {
+    const parsed = await generateGemmaJson<{
+      status?: CallStatus;
+      summary?: string;
+      interested?: boolean;
+      interestLevel?: string;
+      interests?: Array<{ category?: string; equipment?: string; notes?: string }>;
+    }>({
+      prompt,
+      schema: responseSchema,
+      contextLabel: `outbound_analysis_${record.callSid}`,
+    });
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-        status?: CallStatus;
-        summary?: string;
-        interested?: boolean;
-        interestLevel?: string;
-        interests?: Array<{ category?: string; equipment?: string; notes?: string }>;
-      };
-
-      const summary = (parsed.summary || '').trim() || 'Call completed.';
-      const interestAnalysis = sanitizeCallInterestAnalysis({
-        interested: parsed.interested,
-        interestLevel: parsed.interestLevel,
-        interests: parsed.interests,
-        summary,
-      });
-
-      console.log(
-        `[Call Analysis] callSid=${record.callSid} interested=${interestAnalysis.interested} level=${interestAnalysis.interestLevel} categories=${interestAnalysis.interests.map((i) => `${i.category}:${i.equipment}`).join('; ') || 'none'}`
-      );
-
-      return {
-        status: parsed.status && CALL_STATUSES.includes(parsed.status) ? parsed.status : 'Completed',
-        summary,
-        interestAnalysis,
-        usedFallback: false,
-      };
-    } catch (err) {
-      lastErr = err;
-      console.warn(
-        `[Call Analysis] Attempt ${attempt + 1} failed for callSid=${record.callSid}: ${
-          err instanceof Error ? err.message : String(err)
-        }`
-      );
-      if (attempt === 0) {
-        await new Promise((resolve) => setTimeout(resolve, 600));
-      }
-    }
-  }
-
-  const summary = `Call completed (${record.transcript.length} turns). Summary fallback: ${
-    lastErr instanceof Error ? lastErr.message : 'unavailable'
-  }`;
-  return {
-    status: record.status === 'Calling' ? 'Completed' : record.status,
-    summary,
-    interestAnalysis: {
-      interested: false,
-      interestLevel: 'None',
-      interests: [],
+    const summary = (parsed.summary || '').trim() || 'Call completed.';
+    const interestAnalysis = sanitizeCallInterestAnalysis({
+      interested: parsed.interested,
+      interestLevel: parsed.interestLevel,
+      interests: parsed.interests,
       summary,
-    },
-    usedFallback: true,
-  };
+    });
+
+    console.log(
+      `[Call Analysis] direction=outbound callSid=${record.callSid} latencyMs=${Date.now() - analysisStartMs} interested=${interestAnalysis.interested} level=${interestAnalysis.interestLevel} categories=${interestAnalysis.interests.map((i) => `${i.category}:${i.equipment}`).join('; ') || 'none'} fallbackTriggered=false`
+    );
+
+    return {
+      status: parsed.status && CALL_STATUSES.includes(parsed.status) ? parsed.status : 'Completed',
+      summary,
+      interestAnalysis,
+      usedFallback: false,
+    };
+  } catch (err) {
+    console.warn(
+      `[Call Analysis] direction=outbound callSid=${record.callSid} latencyMs=${Date.now() - analysisStartMs} fallbackTriggered=true reason=${JSON.stringify(
+        err instanceof Error ? err.message : String(err)
+      )}`
+    );
+
+    const customerTurns = record.transcript
+      .filter((t) => t.speaker === 'customer' && t.text.trim().length > 0)
+      .map((t) => t.text.trim());
+    const lastCustomerSnippet =
+      customerTurns.length > 0
+        ? ` Caller shared: "${customerTurns.slice(-2).join(' / ').slice(0, 180)}".`
+        : '';
+    const summary = `Call completed with ${record.customerName || 'Caller'} (${record.transcript.length} turns).${lastCustomerSnippet}`;
+    return {
+      status: record.status === 'Calling' ? 'Completed' : record.status,
+      summary,
+      interestAnalysis: {
+        interested: false,
+        interestLevel: 'None',
+        interests: [],
+        summary,
+      },
+      usedFallback: true,
+    };
+  }
 }
 
 /**
@@ -1978,7 +2150,7 @@ async function backfillInterestedFromPrimarySheet(params: {
   accessToken: string;
   existingInterestedRecords: Awaited<ReturnType<typeof fetchInterestedSheetAnalytics>>['records'];
 }): Promise<number> {
-  if (!process.env.GEMINI_API_KEY || !params.primarySheetTab) return 0;
+  if (!getGemmaRuntimeConfig().llmConfigured || !params.primarySheetTab) return 0;
 
   let livePrimary;
   try {
@@ -1995,21 +2167,26 @@ async function backfillInterestedFromPrimarySheet(params: {
     livePrimary.customers,
     livePrimary.columnMap,
     params.existingInterestedRecords
-  ).slice(0, 25);
+  ).slice(0, 30);
 
   if (candidates.length === 0) return 0;
 
-  const customerPayload = candidates.map((entry) => ({
-    rowNumber: entry.customer.rowNumber,
-    customerName: entry.customer.name || 'Unnamed Customer',
-    company: entry.customer.company || '',
-    summary: entry.summary,
-  }));
+  let totalSyncedCount = 0;
+  const BATCH_SIZE = 10;
 
-  try {
-    const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: `Analyze these completed outbound call summaries (English, Hindi, or Hinglish) and extract structured equipment interests ONLY for customers who expressed genuine interest in buying, pricing, quotes, demos, details, or specific equipment/products.
+  for (let offset = 0; offset < candidates.length; offset += BATCH_SIZE) {
+    const batch = candidates.slice(offset, offset + BATCH_SIZE);
+    const batchIdx = Math.floor(offset / BATCH_SIZE) + 1;
+    const customerPayload = batch.map((entry) => ({
+      rowNumber: entry.customer.rowNumber,
+      customerName: entry.customer.name || 'Unnamed Customer',
+      company: entry.customer.company || '',
+      summary: entry.summary,
+    }));
+
+    const batchStartMs = Date.now();
+    try {
+      const backfillPrompt = `Analyze these completed outbound call summaries (English, Hindi, or Hinglish) and extract structured equipment interests ONLY for customers who expressed genuine interest in buying, pricing, quotes, demos, details, or specific equipment/products.
 
 Customers:
 ${JSON.stringify(customerPayload, null, 2)}
@@ -2018,112 +2195,113 @@ Rules:
 - Return one entry per customer rowNumber from the input list.
 - Set interested = true ONLY if the call summary indicates genuine customer interest in equipment/products/services.
 - Whenever interested = true, return at least one item in "interests" with a clean Title Case "category" (e.g., "Cardio Equipment", "Strength Equipment", "Heavy Machinery", "Solar & Power", "Medical Equipment", "Kitchen Equipment", "Construction Equipment", "CCTV & Security", etc.) and specific "equipment" name(s).
-- If the customer declined, was not interested, busy, or no product interest is mentioned, set interested = false, interestLevel = "None", and interests = [].`,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            results: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  rowNumber: { type: Type.INTEGER },
-                  interested: { type: Type.BOOLEAN },
-                  interestLevel: {
-                    type: Type.STRING,
-                    enum: ['High', 'Medium', 'Low', 'None'],
-                  },
-                  interests: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        category: { type: Type.STRING },
-                        equipment: { type: Type.STRING },
-                        notes: { type: Type.STRING },
-                      },
-                      required: ['category', 'equipment'],
+- If the customer declined, was not interested, busy, or no product interest is mentioned, set interested = false, interestLevel = "None", and interests = [].`;
+
+      const backfillSchema = {
+        type: Type.OBJECT,
+        properties: {
+          results: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                rowNumber: { type: Type.INTEGER },
+                interested: { type: Type.BOOLEAN },
+                interestLevel: {
+                  type: Type.STRING,
+                  enum: ['High', 'Medium', 'Low', 'None'],
+                },
+                interests: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      category: { type: Type.STRING },
+                      equipment: { type: Type.STRING },
+                      notes: { type: Type.STRING },
                     },
+                    required: ['category', 'equipment'],
                   },
                 },
-                required: ['rowNumber', 'interested', 'interestLevel', 'interests'],
               },
+              required: ['rowNumber', 'interested', 'interestLevel', 'interests'],
             },
           },
-          required: ['results'],
         },
-      },
-    });
+        required: ['results'],
+      };
 
-    const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-      results?: Array<{
-        rowNumber?: number;
-        interested?: boolean;
-        interestLevel?: string;
-        interests?: Array<{ category?: string; equipment?: string; notes?: string }>;
-      }>;
-    };
-
-    const byRow = new Map<number, (typeof candidates)[number]>();
-    for (const entry of candidates) {
-      byRow.set(entry.customer.rowNumber, entry);
-    }
-
-    let syncedCount = 0;
-    for (const item of parsed.results ?? []) {
-      const rowNum = Number(item.rowNumber);
-      const entry = byRow.get(rowNum);
-      if (!entry) continue;
-      const { customer, summary, lastCalled } = entry;
-
-      const analysis = sanitizeCallInterestAnalysis({
-        interested: item.interested,
-        interestLevel: item.interestLevel,
-        interests: item.interests,
-        summary,
+      const parsed = await generateGemmaJson<{
+        results?: Array<{
+          rowNumber?: number;
+          interested?: boolean;
+          interestLevel?: string;
+          interests?: Array<{ category?: string; equipment?: string; notes?: string }>;
+        }>;
+      }>({
+        prompt: backfillPrompt,
+        schema: backfillSchema,
+        contextLabel: `backfill_batch_${batchIdx}`,
       });
 
-      if (!analysis.interested || analysis.interests.length === 0) continue;
+      const byRow = new Map<number, (typeof batch)[number]>();
+      for (const entry of batch) {
+        byRow.set(entry.customer.rowNumber, entry);
+      }
 
-      await upsertInterestedCustomerInSheet({
-        spreadsheetId: params.spreadsheetId,
-        accessToken: params.accessToken,
-        customerName: customer.name || 'Unnamed Customer',
-        phone: customer.normalizedPhone || customer.phone,
-        email: customer.email || '',
-        company: customer.company || '',
-        location: customer.location || '',
-        callSid: `sheet_row_${customer.rowNumber}`,
-        sourceRowNumber: customer.rowNumber,
-        timestamp: lastCalled || formatIstTimestamp(),
-        analysis,
-      });
-      syncedCount += 1;
-    }
+      let batchSynced = 0;
+      for (const item of parsed.results ?? []) {
+        const rowNum = Number(item.rowNumber);
+        const entry = byRow.get(rowNum);
+        if (!entry) continue;
+        const { customer, summary, lastCalled } = entry;
 
-    if (syncedCount > 0) {
+        const analysis = sanitizeCallInterestAnalysis({
+          interested: item.interested,
+          interestLevel: item.interestLevel,
+          interests: item.interests,
+          summary,
+        });
+
+        if (!analysis.interested || analysis.interests.length === 0) continue;
+
+        await upsertInterestedCustomerInSheet({
+          spreadsheetId: params.spreadsheetId,
+          accessToken: params.accessToken,
+          customerName: customer.name || 'Unnamed Customer',
+          phone: customer.normalizedPhone || customer.phone,
+          email: customer.email || '',
+          company: customer.company || '',
+          location: customer.location || '',
+          callSid: `sheet_row_${customer.rowNumber}`,
+          sourceRowNumber: customer.rowNumber,
+          timestamp: lastCalled || formatIstTimestamp(),
+          analysis,
+        });
+        batchSynced += 1;
+      }
+
+      totalSyncedCount += batchSynced;
       console.log(
-        `[Interested Sheet] Backfilled ${syncedCount} interested lead(s) from primary tab "${params.primarySheetTab}"`
+        `[Interested Sheet Backfill] batch=${batchIdx} size=${batch.length} synced=${batchSynced} latencyMs=${Date.now() - batchStartMs} tab="${params.primarySheetTab}"`
+      );
+    } catch (err) {
+      console.warn(
+        `[Interested Sheet Backfill] batch=${batchIdx} skipped gracefully (latencyMs=${Date.now() - batchStartMs}): ${
+          err instanceof Error ? err.message : String(err)
+        }`
       );
     }
-    return syncedCount;
-  } catch (err) {
-    console.warn(
-      `[Interested Sheet] Primary sheet backfill skipped: ${
-        err instanceof Error ? err.message : String(err)
-      }`
-    );
-    return 0;
   }
+
+  return totalSyncedCount;
 }
 
 /**
  * Flushes any finalized-but-unsynced call records belonging to this user & spreadsheet
  * into the "Interested Customers" Google Sheet tab (re-analyzing any record whose initial
- * analysis failed or hit a fallback).
+ * analysis failed or hit a fallback). Isolated per-record so a single transient error
+ * never blocks other records or breaks the analytics sync endpoint.
  */
 async function flushUnsyncedCallRecordsToSheet(params: {
   ownerSub: string;
@@ -2141,36 +2319,44 @@ async function flushUnsyncedCallRecordsToSheet(params: {
       continue;
     }
 
-    if (rec.finalizingPromise) {
-      await rec.finalizingPromise;
-    }
-    if (!rec.terminal || rec.interestedSheetSynced) {
-      continue;
-    }
+    try {
+      if (rec.finalizingPromise) {
+        await rec.finalizingPromise;
+      }
+      if (!rec.terminal || rec.interestedSheetSynced) {
+        continue;
+      }
 
-    if (!rec.interestAnalysis || rec.summaryFallback) {
-      const analysisRes = await summarizeCallTranscript(rec);
-      rec.interestAnalysis = analysisRes.interestAnalysis;
-      rec.summary = analysisRes.summary || rec.summary;
-      rec.summaryFallback = Boolean(analysisRes.usedFallback);
-    }
+      if (!rec.interestAnalysis || rec.summaryFallback) {
+        const analysisRes = await summarizeCallTranscript(rec);
+        rec.interestAnalysis = analysisRes.interestAnalysis;
+        rec.summary = analysisRes.summary || rec.summary;
+        rec.summaryFallback = Boolean(analysisRes.usedFallback);
+      }
 
-    if (rec.interestAnalysis?.interested && rec.interestAnalysis.interests.length > 0) {
-      await upsertInterestedCustomerInSheet({
-        spreadsheetId: params.spreadsheetId,
-        accessToken: params.accessToken,
-        customerName: rec.customerName,
-        phone: rec.phone,
-        email: rec.email,
-        company: rec.company,
-        location: rec.location,
-        callSid: rec.callSid,
-        sourceRowNumber: rec.rowNumber,
-        timestamp: rec.endedAt || formatIstTimestamp(),
-        analysis: rec.interestAnalysis,
-      });
-      rec.interestedSheetSynced = true;
-      syncedCount += 1;
+      if (rec.interestAnalysis?.interested && rec.interestAnalysis.interests.length > 0) {
+        await upsertInterestedCustomerInSheet({
+          spreadsheetId: params.spreadsheetId,
+          accessToken: params.accessToken,
+          customerName: rec.customerName,
+          phone: rec.phone,
+          email: rec.email,
+          company: rec.company,
+          location: rec.location,
+          callSid: rec.callSid,
+          sourceRowNumber: rec.rowNumber,
+          timestamp: rec.endedAt || formatIstTimestamp(),
+          analysis: rec.interestAnalysis,
+        });
+        rec.interestedSheetSynced = true;
+        syncedCount += 1;
+      }
+    } catch (flushErr) {
+      console.warn(
+        `[Interested Sheet] Flush deferred for callSid=${rec.callSid}: ${
+          flushErr instanceof Error ? flushErr.message : String(flushErr)
+        }`
+      );
     }
   }
   return syncedCount;
@@ -2303,6 +2489,68 @@ async function finalizeCallRecord(rec: InternalCallRecord, finalStatus?: CallSta
         saveInboundStore();
       }
 
+      // Automatic Post-Call WhatsApp Follow-Up (if enabled and server gateway configured)
+      if (!rec.whatsappAutoSent) {
+        const autoTrigger = resolvePostCallWhatsAppTrigger({
+          config: whatsappAutoConfig,
+          status: rec.status,
+          interested: Boolean(rec.interestAnalysis?.interested),
+          booking: rec.bookingDetails,
+          summary: rec.summary,
+          customerName: rec.customerName,
+          phone: rec.phone,
+          company: rec.company,
+          extraFields: rec.extraFields,
+        });
+        if (autoTrigger.shouldSend && autoTrigger.trigger && getWhatsAppGatewayStatus().configured) {
+          rec.whatsappAutoSent = true;
+          try {
+            const waResult = await sendWhatsAppMessage({
+              toPhone: rec.phone,
+              text: autoTrigger.messageText,
+              customerName: rec.customerName,
+              templateName: whatsappAutoConfig.useApprovedTemplate
+                ? whatsappAutoConfig.templateName
+                : undefined,
+              templateLanguageCode: whatsappAutoConfig.templateLanguageCode,
+              templateParameters: whatsappAutoConfig.useApprovedTemplate
+                ? [rec.customerName || 'Customer', rec.summary || 'Admission enquiry']
+                : undefined,
+            });
+            recordWhatsAppLog({
+              id: `wa_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+              timestamp: formatIstTimestamp(),
+              customerName: rec.customerName || 'Caller',
+              phone: rec.phone,
+              trigger: autoTrigger.trigger,
+              provider: waResult.provider,
+              status: waResult.ok ? 'sent' : 'failed',
+              messageText: autoTrigger.messageText,
+              providerMessageId: waResult.providerMessageId,
+              error: waResult.error,
+              callSid: rec.callSid,
+            });
+            const waEventPayload = {
+              callSid: rec.callSid,
+              trigger: autoTrigger.trigger,
+              ok: waResult.ok,
+              at: new Date().toISOString(),
+            };
+            if (rec.callDirection === 'inbound') {
+              broadcastAllOwnersEvent('whatsapp_updated', waEventPayload);
+            } else {
+              broadcastOwnerEvent(rec.ownerSub, 'whatsapp_updated', waEventPayload);
+            }
+          } catch (waErr) {
+            console.warn(
+              `[WhatsApp Post-Call] Auto-send failed for ${rec.callSid}: ${
+                waErr instanceof Error ? waErr.message : String(waErr)
+              }`
+            );
+          }
+        }
+      }
+
       // Push instant real-time update to open dashboard tabs
       const finalizedPayload = {
         callSid: rec.callSid,
@@ -2381,18 +2629,6 @@ async function pollExotelCallStatus(rec: InternalCallRecord): Promise<void> {
   }
 }
 
-function buildLanguageGreetingInstruction(
-  language: ConversationLanguage,
-  customerName: string
-): string {
-  if (language === 'Hindi') {
-    return `फोन कॉल जुड़ गई है। कृपया ${customerName} को हिंदी में विनम्र नमस्ते कहें और संक्षेप में कॉल का कारण बताएं।`;
-  }
-  if (language === 'English') {
-    return `The outbound call is now connected. Greet ${customerName} politely in clear Indian English and briefly state the reason for calling.`;
-  }
-  return `The outbound call is connected. Greet ${customerName} warmly in natural Hinglish (Hindi + English) and briefly introduce the purpose of the call.`;
-}
 
 function buildInboundBookingSystemInstruction(params: {
   language: ConversationLanguage;
@@ -2431,6 +2667,7 @@ function buildInboundGreetingInstruction(params: {
 
 async function startServer() {
   loadInboundStore();
+  loadWhatsAppStore();
   const app = express();
   app.disable('x-powered-by');
   app.use((_req, res, next) => {
@@ -2445,12 +2682,24 @@ async function startServer() {
   app.get('/api/health', async (req, res) => {
     const token = extractBearerToken(req);
     const verifiedUser = token ? await verifyGoogleAccessToken(token) : null;
+    const gemmaCfg = getGemmaRuntimeConfig();
+    const waGateway = getWhatsAppGatewayStatus();
     res.json({
       status: 'ok',
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      geminiConfigured: gemmaCfg.voiceConfigured,
+      aiEngine: {
+        llmProvider: gemmaCfg.provider,
+        analysisModel: gemmaCfg.analysisModel,
+        voiceModel: gemmaCfg.voiceModel,
+        sttModel: gemmaCfg.sttModel,
+        ttsModel: gemmaCfg.ttsModel,
+        voicePipeline: gemmaCfg.provider === 'hosted-gemini' ? 'STT -> Gemini -> TTS' : 'STT -> Gemma 4 -> TTS',
+        configured: gemmaCfg.voiceConfigured,
+      },
       autoDisconnect: true,
       inactivityTimeoutMs: CALL_INACTIVITY_TIMEOUT_MS,
       exotel: getExotelConfigStatus(Boolean(verifiedUser), req),
+      whatsapp: waGateway,
       timestamp: new Date().toISOString(),
     });
   });
@@ -2950,14 +3199,12 @@ async function startServer() {
         : 'Kore';
     const resolvedPrompt =
       typeof systemPrompt === 'string' && systemPrompt.trim()
-        ? systemPrompt.trim().slice(0, 4000)
+        ? systemPrompt.trim().slice(0, 12000)
         : getDefaultPromptForLanguage(safeLang);
 
+    const verifiedStudentName = resolveVerifiedStudentName(verifiedCustomer.name);
     const webhookToken = crypto.randomBytes(24).toString('hex');
-    const safeCustomName = sanitizeExotelCustomFieldValue(
-      verifiedCustomer.name || 'Customer',
-      60
-    );
+    const safeCustomName = sanitizeExotelCustomFieldValue(verifiedStudentName, 60);
     const safeCustomPhone = sanitizeExotelCustomFieldValue(
       verifiedCustomer.normalizedPhone,
       20
@@ -2983,7 +3230,7 @@ async function startServer() {
         CallType: 'trans',
         TimeOut: '30',
         TimeLimit: '180',
-        CustomField: `row=${verifiedCustomer.rowNumber}|customerId=${sanitizeExotelCustomFieldValue(verifiedCustomer.id, 40)}|sheetId=${sanitizeExotelCustomFieldValue(spreadsheetId, 60)}|name=${safeCustomName || 'Customer'}|phone=${safeCustomPhone}|lang=${safeLang}|voice=${safeVoiceName}`,
+        CustomField: `row=${verifiedCustomer.rowNumber}|customerId=${sanitizeExotelCustomFieldValue(verifiedCustomer.id, 40)}|sheetId=${sanitizeExotelCustomFieldValue(spreadsheetId, 60)}|name=${safeCustomName}|phone=${safeCustomPhone}|lang=${safeLang}|voice=${safeVoiceName}`,
       });
       if (appUrl) {
         params.set('StatusCallback', `${appUrl}/api/exotel/webhook?token=${webhookToken}`);
@@ -3021,11 +3268,12 @@ async function startServer() {
               spreadsheetId,
               sheetTab: liveSheet.sheetTab,
               rowNumber: verifiedCustomer.rowNumber,
-              customerName: verifiedCustomer.name || 'Unnamed Customer',
+              customerName: verifiedStudentName || 'Unnamed Customer',
               phone: verifiedCustomer.normalizedPhone,
               email: verifiedCustomer.email || '',
               company: verifiedCustomer.company || '',
               location: verifiedCustomer.location || '',
+              extraFields: verifiedCustomer.extraFields,
               language: safeLang,
               voiceName: safeVoiceName,
               systemPrompt: resolvedPrompt,
@@ -3120,11 +3368,12 @@ async function startServer() {
       spreadsheetId,
       sheetTab: liveSheet.sheetTab,
       rowNumber: verifiedCustomer.rowNumber,
-      customerName: verifiedCustomer.name || 'Unnamed Customer',
+      customerName: verifiedStudentName || 'Unnamed Customer',
       phone: verifiedCustomer.normalizedPhone,
       email: verifiedCustomer.email || '',
       company: verifiedCustomer.company || '',
       location: verifiedCustomer.location || '',
+      extraFields: verifiedCustomer.extraFields,
       language: safeLang,
       voiceName: safeVoiceName,
       systemPrompt: resolvedPrompt,
@@ -3198,9 +3447,9 @@ async function startServer() {
       return;
     }
 
-    if (!process.env.GEMINI_API_KEY) {
+    if (!getGemmaRuntimeConfig().voiceConfigured) {
       res.status(503).json({
-        error: 'GEMINI_API_KEY is not configured on the server for live voice sessions.',
+        error: 'Gemma 4 voice engine (GEMINI_API_KEY or GEMMA_API_URL + STT/TTS) is not configured on the server.',
       });
       return;
     }
@@ -3288,9 +3537,10 @@ async function startServer() {
         : 'Kore';
     const resolvedPrompt =
       typeof systemPrompt === 'string' && systemPrompt.trim()
-        ? systemPrompt.trim().slice(0, 4000)
+        ? systemPrompt.trim().slice(0, 12000)
         : getDefaultPromptForLanguage(safeLang);
 
+    const verifiedStudentName = resolveVerifiedStudentName(verifiedCustomer.name);
     const nowMs = Date.now();
     const callSid = `demo_${nowMs}_${crypto.randomBytes(4).toString('hex')}`;
     const ticket = crypto.randomBytes(24).toString('hex');
@@ -3303,11 +3553,12 @@ async function startServer() {
       spreadsheetId,
       sheetTab: liveSheet.sheetTab,
       rowNumber: verifiedCustomer.rowNumber,
-      customerName: verifiedCustomer.name || 'Unnamed Customer',
+      customerName: verifiedStudentName || 'Unnamed Customer',
       phone: verifiedCustomer.normalizedPhone,
       email: verifiedCustomer.email || '',
       company: verifiedCustomer.company || '',
       location: verifiedCustomer.location || '',
+      extraFields: verifiedCustomer.extraFields,
       language: safeLang,
       voiceName: safeVoiceName,
       systemPrompt: resolvedPrompt,
@@ -3368,9 +3619,9 @@ async function startServer() {
       return;
     }
 
-    if (!process.env.GEMINI_API_KEY) {
+    if (!getGemmaRuntimeConfig().voiceConfigured) {
       res.status(503).json({
-        error: 'GEMINI_API_KEY is not configured on the server for live voice sessions.',
+        error: 'Gemma 4 voice engine (GEMINI_API_KEY or GEMMA_API_URL + STT/TTS) is not configured on the server.',
       });
       return;
     }
@@ -3516,6 +3767,360 @@ async function startServer() {
     };
     saveInboundStore();
     res.json({ saved: true, config: inboundAgentConfig });
+  });
+
+  // WhatsApp Gateway Status, Auto-Messaging Rules & Delivery Logs
+  app.get('/api/whatsapp/status', async (req, res) => {
+    const accessToken = extractBearerToken(req);
+    const verifiedUser = accessToken ? await verifyGoogleAccessToken(accessToken) : null;
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Google sign-in is required to view WhatsApp automation status.' });
+      return;
+    }
+    res.json(buildWhatsAppStatusSnapshot());
+  });
+
+  app.post('/api/whatsapp/config', async (req, res) => {
+    const accessToken = extractBearerToken(req);
+    const verifiedUser = accessToken ? await verifyGoogleAccessToken(accessToken) : null;
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Google sign-in is required to save WhatsApp settings.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Partial<WhatsAppAutomationConfig>;
+    whatsappAutoConfig = {
+      autoSendAfterCall: Boolean(body.autoSendAfterCall ?? whatsappAutoConfig.autoSendAfterCall),
+      sendOnCompleted: body.sendOnCompleted ?? whatsappAutoConfig.sendOnCompleted,
+      sendOnMissed: body.sendOnMissed ?? whatsappAutoConfig.sendOnMissed,
+      sendOnInterested: body.sendOnInterested ?? whatsappAutoConfig.sendOnInterested,
+      sendOnInboundBooking: body.sendOnInboundBooking ?? whatsappAutoConfig.sendOnInboundBooking,
+      respectDndColumn: body.respectDndColumn ?? whatsappAutoConfig.respectDndColumn,
+      delayBetweenMessagesMs:
+        typeof body.delayBetweenMessagesMs === 'number' && Number.isFinite(body.delayBetweenMessagesMs)
+          ? Math.max(300, Math.min(10000, Math.round(body.delayBetweenMessagesMs)))
+          : whatsappAutoConfig.delayBetweenMessagesMs,
+      useApprovedTemplate: Boolean(body.useApprovedTemplate ?? whatsappAutoConfig.useApprovedTemplate),
+      templateName:
+        typeof body.templateName === 'string'
+          ? body.templateName.trim().slice(0, 120)
+          : whatsappAutoConfig.templateName,
+      templateLanguageCode:
+        typeof body.templateLanguageCode === 'string' && body.templateLanguageCode.trim()
+          ? body.templateLanguageCode.trim().slice(0, 16)
+          : whatsappAutoConfig.templateLanguageCode,
+      bulkTemplateText:
+        typeof body.bulkTemplateText === 'string' && body.bulkTemplateText.trim()
+          ? body.bulkTemplateText.trim().slice(0, 2000)
+          : whatsappAutoConfig.bulkTemplateText,
+      completedCallTemplate:
+        typeof body.completedCallTemplate === 'string' && body.completedCallTemplate.trim()
+          ? body.completedCallTemplate.trim().slice(0, 2000)
+          : whatsappAutoConfig.completedCallTemplate,
+      missedCallTemplate:
+        typeof body.missedCallTemplate === 'string' && body.missedCallTemplate.trim()
+          ? body.missedCallTemplate.trim().slice(0, 2000)
+          : whatsappAutoConfig.missedCallTemplate,
+      bookingConfirmTemplate:
+        typeof body.bookingConfirmTemplate === 'string' && body.bookingConfirmTemplate.trim()
+          ? body.bookingConfirmTemplate.trim().slice(0, 2000)
+          : whatsappAutoConfig.bookingConfirmTemplate,
+      updatedAt: new Date().toISOString(),
+    };
+    saveWhatsAppStore();
+    res.json({ saved: true, ...buildWhatsAppStatusSnapshot() });
+  });
+
+  app.post('/api/whatsapp/draft', async (req, res) => {
+    const accessToken = extractBearerToken(req);
+    const verifiedUser = accessToken ? await verifyGoogleAccessToken(accessToken) : null;
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Google sign-in is required to generate WhatsApp templates.' });
+      return;
+    }
+
+    const { goal, language, triggerType } = (req.body ?? {}) as {
+      goal?: string;
+      language?: ConversationLanguage;
+      triggerType?: 'bulk' | 'completed' | 'missed' | 'booking';
+    };
+    const safeLang: ConversationLanguage =
+      language === 'Hindi' || language === 'English' || language === 'Hinglish'
+        ? language
+        : 'Hinglish';
+    const safeGoal = String(goal || 'Parul University admission counselling brochure and callback follow-up').trim().slice(0, 400);
+
+    try {
+      const drafted = await generateGemmaJson<{ message: string }>({
+        prompt: `Write a crisp, warm, natural WhatsApp message in ${safeLang} for this goal: "${safeGoal}" (scenario: ${triggerType || 'bulk'}).
+Rules:
+- Keep it concise (2-4 short sentences, ideal for WhatsApp, no excessive emojis or spammy formatting).
+- Include the placeholder {name} to personalize for the student/customer.
+- If helpful for the scenario, you may use {course} (for course interest) or {summary} (for call summary) or {bookingId} / {dateTime} (for bookings).
+- Never invent fake fee numbers or guarantees.
+Return JSON: {"message": "..."}`,
+        schema: {
+          type: Type.OBJECT,
+          properties: {
+            message: { type: Type.STRING },
+          },
+          required: ['message'],
+        },
+        contextLabel: 'whatsapp_template_draft',
+      });
+      res.json({ message: String(drafted.message || '').trim() });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Could not draft WhatsApp message.',
+      });
+    }
+  });
+
+  app.post('/api/whatsapp/send', async (req, res) => {
+    const accessToken = extractBearerToken(req);
+    const verifiedUser = accessToken ? await verifyGoogleAccessToken(accessToken) : null;
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Google sign-in is required to send WhatsApp messages.' });
+      return;
+    }
+
+    const {
+      phone,
+      customerName,
+      messageText,
+      trigger = 'bulk-campaign',
+      manualDispatch = false,
+      templateName,
+      templateLanguageCode,
+    } = (req.body ?? {}) as {
+      phone?: string;
+      customerName?: string;
+      messageText?: string;
+      trigger?: WhatsAppTriggerSource;
+      manualDispatch?: boolean;
+      templateName?: string;
+      templateLanguageCode?: string;
+    };
+
+    const digits = normalizeWhatsAppDigits(String(phone || ''));
+    if (!digits) {
+      res.status(400).json({ error: 'Valid phone number is required for WhatsApp delivery.' });
+      return;
+    }
+    const safeText = String(messageText || '').trim().slice(0, 2000);
+    if (!safeText) {
+      res.status(400).json({ error: 'Message text cannot be empty.' });
+      return;
+    }
+    const safeName = String(customerName || 'Customer').trim().slice(0, 120);
+
+    if (manualDispatch) {
+      const logEntry: WhatsAppLogEntry = {
+        id: `wa_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+        timestamp: formatIstTimestamp(),
+        customerName: safeName,
+        phone: `+${digits}`,
+        trigger,
+        provider: 'wa-me',
+        status: 'manual-link',
+        messageText: safeText,
+        providerMessageId: null,
+        error: null,
+      };
+      recordWhatsAppLog(logEntry);
+      broadcastOwnerEvent(verifiedUser.sub, 'whatsapp_updated', {
+        id: logEntry.id,
+        at: new Date().toISOString(),
+      });
+      res.json({ ok: true, entry: logEntry, snapshot: buildWhatsAppStatusSnapshot() });
+      return;
+    }
+
+    const result = await sendWhatsAppMessage({
+      toPhone: digits,
+      text: safeText,
+      customerName: safeName,
+      templateName: typeof templateName === 'string' ? templateName.trim() : undefined,
+      templateLanguageCode:
+        typeof templateLanguageCode === 'string' ? templateLanguageCode.trim() : undefined,
+      templateParameters: templateName ? [safeName] : undefined,
+    });
+
+    const logEntry: WhatsAppLogEntry = {
+      id: `wa_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+      timestamp: formatIstTimestamp(),
+      customerName: safeName,
+      phone: `+${digits}`,
+      trigger,
+      provider: result.provider,
+      status: result.ok ? 'sent' : 'failed',
+      messageText: safeText,
+      providerMessageId: result.providerMessageId,
+      error: result.error,
+    };
+    recordWhatsAppLog(logEntry);
+    broadcastOwnerEvent(verifiedUser.sub, 'whatsapp_updated', {
+      id: logEntry.id,
+      ok: result.ok,
+      at: new Date().toISOString(),
+    });
+
+    res.status(result.ok ? 200 : 422).json({
+      ok: result.ok,
+      entry: logEntry,
+      error: result.error,
+      snapshot: buildWhatsAppStatusSnapshot(),
+    });
+  });
+
+  app.post('/api/whatsapp/bulk-send', async (req, res) => {
+    const accessToken = extractBearerToken(req);
+    const verifiedUser = accessToken ? await verifyGoogleAccessToken(accessToken) : null;
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Google sign-in is required to send bulk WhatsApp messages.' });
+      return;
+    }
+
+    const gateway = getWhatsAppGatewayStatus();
+    if (!gateway.configured) {
+      res.status(400).json({
+        error:
+          'No automated WhatsApp Business API gateway is configured on the server. Add Meta Cloud API, Twilio WhatsApp, or Webhook credentials in Secrets, or use the Built-In wa.me Queue in the dashboard.',
+      });
+      return;
+    }
+
+    const {
+      recipients,
+      messageTemplate,
+      delayMs,
+      useApprovedTemplate,
+      templateName,
+      templateLanguageCode,
+    } = (req.body ?? {}) as {
+      recipients?: Array<{
+        name?: string;
+        phone?: string;
+        company?: string;
+        location?: string;
+        course?: string;
+        summary?: string;
+        extraFields?: Record<string, string>;
+      }>;
+      messageTemplate?: string;
+      delayMs?: number;
+      useApprovedTemplate?: boolean;
+      templateName?: string;
+      templateLanguageCode?: string;
+    };
+
+    if (!Array.isArray(recipients) || recipients.length === 0) {
+      res.status(400).json({ error: 'No recipients selected for WhatsApp broadcast.' });
+      return;
+    }
+
+    const cappedRecipients = recipients.slice(0, 500);
+    const templateText = String(messageTemplate || whatsappAutoConfig.bulkTemplateText).trim().slice(0, 2000);
+    const safeDelayMs = Math.max(300, Math.min(10_000, Number(delayMs ?? whatsappAutoConfig.delayBetweenMessagesMs) || 1200));
+
+    const prevController = activeWhatsappBatches.get(verifiedUser.sub);
+    if (prevController) prevController.abort();
+    const controller = new AbortController();
+    activeWhatsappBatches.set(verifiedUser.sub, controller);
+
+    let sentCount = 0;
+    let failedCount = 0;
+    let skippedCount = 0;
+    const seenPhones = new Set<string>();
+    const createdLogs: WhatsAppLogEntry[] = [];
+
+    try {
+      for (let i = 0; i < cappedRecipients.length; i += 1) {
+        if (controller.signal.aborted) break;
+        const r = cappedRecipients[i];
+        const digits = normalizeWhatsAppDigits(String(r.phone || ''));
+        if (!digits || seenPhones.has(digits)) {
+          skippedCount += 1;
+          continue;
+        }
+        seenPhones.add(digits);
+
+        const safeName = String(r.name || 'Customer').trim().slice(0, 120) || 'Customer';
+        const personalized = renderWhatsAppMessage(templateText, {
+          name: safeName,
+          phone: `+${digits}`,
+          company: r.company,
+          location: r.location,
+          course: r.course,
+          summary: r.summary,
+          extraFields: r.extraFields,
+        });
+
+        const sendRes = await sendWhatsAppMessage({
+          toPhone: digits,
+          text: personalized,
+          customerName: safeName,
+          templateName: useApprovedTemplate && templateName ? templateName.trim() : undefined,
+          templateLanguageCode: templateLanguageCode?.trim() || 'en',
+          templateParameters: useApprovedTemplate && templateName ? [safeName] : undefined,
+        });
+
+        if (sendRes.ok) sentCount += 1;
+        else failedCount += 1;
+
+        const entry: WhatsAppLogEntry = {
+          id: `wa_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+          timestamp: formatIstTimestamp(),
+          customerName: safeName,
+          phone: `+${digits}`,
+          trigger: 'bulk-campaign',
+          provider: sendRes.provider,
+          status: sendRes.ok ? 'sent' : 'failed',
+          messageText: personalized,
+          providerMessageId: sendRes.providerMessageId,
+          error: sendRes.error,
+        };
+        recordWhatsAppLog(entry);
+        createdLogs.push(entry);
+
+        if (i + 1 < cappedRecipients.length && !controller.signal.aborted) {
+          await new Promise((rWait) => setTimeout(rWait, safeDelayMs));
+        }
+      }
+    } finally {
+      if (activeWhatsappBatches.get(verifiedUser.sub) === controller) {
+        activeWhatsappBatches.delete(verifiedUser.sub);
+      }
+      broadcastOwnerEvent(verifiedUser.sub, 'whatsapp_updated', {
+        sentCount,
+        failedCount,
+        at: new Date().toISOString(),
+      });
+    }
+
+    res.json({
+      aborted: controller.signal.aborted,
+      sentCount,
+      failedCount,
+      skippedCount,
+      logs: createdLogs,
+      snapshot: buildWhatsAppStatusSnapshot(),
+    });
+  });
+
+  app.post('/api/whatsapp/bulk-stop', async (req, res) => {
+    const accessToken = extractBearerToken(req);
+    const verifiedUser = accessToken ? await verifyGoogleAccessToken(accessToken) : null;
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Google sign-in is required.' });
+      return;
+    }
+    const ctrl = activeWhatsappBatches.get(verifiedUser.sub);
+    if (ctrl) {
+      ctrl.abort();
+      activeWhatsappBatches.delete(verifiedUser.sub);
+    }
+    res.json({ stopped: true });
   });
 
   // Fetch durable server-side inbound bookings (works even when Google Sheet is not yet connected)
@@ -4072,10 +4677,10 @@ async function startServer() {
     }
   });
 
-  // Exotel Voicebot Applet (8kHz/16kHz PCM16) <-> Gemini Live API (Hindi / English / Hinglish)
+  // Exotel Voicebot Applet (8kHz/16kHz PCM16) <-> STT -> Gemma 4 -> TTS (Hindi / English / Hinglish)
   exotelWss.on('connection', (exotelWs: WebSocket, request: http.IncomingMessage) => {
     const reqUrl = new URL(request?.url || '/exotel/media-stream', 'http://localhost');
-    let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+    let liveSession: GemmaVoiceSession | null = null;
     let connectingLive = false;
     let streamSid: string | null = null;
     let activeRecord: InternalCallRecord | null = null;
@@ -4282,14 +4887,12 @@ async function startServer() {
         agentAudioSentInCurrentTurn = false;
         currentTurnAgentText = '';
         try {
-          liveSession.sendRealtimeInput({
-            text: buildInactivityClosingInstruction(activeLanguage),
-          });
+          liveSession.requestInactivityClosing(buildInactivityClosingInstruction(activeLanguage));
         } catch {
           onGoodbyeAudioCompleted('safety_timeout');
           return;
         }
-        // Hard safety cutoff in case Gemini does not emit turnComplete
+        // Hard safety cutoff in case TTS/Gemma does not complete cleanly
         goodbyeSafetyTimer = setTimeout(() => {
           if (agentAudioSentInCurrentTurn) {
             beginWaitingForGoodbyePlayback('inactivity_timeout');
@@ -4335,7 +4938,7 @@ async function startServer() {
       }
     };
 
-    const forwardExotelMediaToGemini = (payloadB64: string) => {
+    const forwardExotelMediaToGemma = (payloadB64: string) => {
       if (!liveSession || !payloadB64 || endCallPhase !== 'active') {
         return;
       }
@@ -4351,12 +4954,7 @@ async function startServer() {
       }
       const pcm16k = resamplePcm16(pcmIn, exotelSampleRate, 16000);
       if (pcm16k.byteLength < 2) return;
-      liveSession.sendRealtimeInput({
-        audio: {
-          data: Buffer.from(pcm16k).toString('base64'),
-          mimeType: 'audio/pcm;rate=16000',
-        },
-      });
+      liveSession.pushAudio16k(pcm16k);
     };
 
     const cleanup = async (reason?: string) => {
@@ -4572,7 +5170,7 @@ async function startServer() {
                 rowNumber: isInboundCall ? 0 : apiCustom.rowNumber || parsedCustom.rowNumber || 0,
                 customerName: isInboundCall
                   ? 'Inbound Caller'
-                  : apiCustom.name || parsedCustom.name || 'Customer',
+                  : resolveVerifiedStudentName(apiCustom.name || parsedCustom.name) || 'Unnamed Customer',
                 phone: resolvedPhone,
                 email: '',
                 company: '',
@@ -4657,16 +5255,18 @@ async function startServer() {
             `[Exotel Voicebot WS] Stream attached Mode=${activeRecord.callDirection.toUpperCase()} CallSid=${activeRecord.callSid} StreamSid=${streamSid || 'none'} Rate=${exotelSampleRate}Hz InactivityTimeout=${CALL_INACTIVITY_TIMEOUT_MS}ms`
           );
 
-          if (!process.env.GEMINI_API_KEY) {
+          const gemmaCfg = getGemmaRuntimeConfig();
+          if (!gemmaCfg.voiceConfigured) {
             connectingLive = false;
-            activeRecord.error = 'GEMINI_API_KEY is missing on the server.';
-            recordVoicebotEvent('gemini_missing_key', 'GEMINI_API_KEY is not set');
+            activeRecord.error = 'Gemma 4 voice engine credentials are missing on the server.';
+            recordVoicebotEvent('gemma_missing_key', 'Gemma 4 STT/LLM/TTS config missing');
             exotelWs.close(1011, 'Voice AI unavailable');
             return;
           }
 
-          const customerName = activeRecord.customerName || parsedCustom.name || 'Customer';
-          const companyPart = activeRecord.company ? ` from ${activeRecord.company}` : '';
+          const customerName =
+            resolveVerifiedStudentName(activeRecord.customerName) ||
+            resolveVerifiedStudentName(parsedCustom.name);
           const language: ConversationLanguage = activeRecord.language || 'Hinglish';
           activeLanguage = language;
           const voiceName = activeRecord.voiceName || 'Kore';
@@ -4681,46 +5281,127 @@ async function startServer() {
                 inboundPrompt: basePrompt,
                 callerPhone: activeRecord.phone,
               })
-            : `${basePrompt}\n\n` +
-              `Conversation language: ${language}. You are on a live outbound phone call with ${customerName}${companyPart}. ` +
-              `Speak naturally, politely, and concisely like a real Indian outbound calling representative. Wait for the customer to respond after your greeting.\n\n` +
-              buildCallTerminationInstruction(language);
+            : buildOutboundCounsellingSystemInstruction({
+                language,
+                basePrompt,
+                student: {
+                  name: customerName,
+                  phone: activeRecord.phone,
+                  email: activeRecord.email,
+                  company: activeRecord.company,
+                  location: activeRecord.location,
+                  extraFields: activeRecord.extraFields,
+                },
+              });
 
           const liveTools: FunctionDeclaration[] = isInboundCall
             ? [SAVE_INBOUND_BOOKING_TOOL, END_CALL_TOOL]
             : [END_CALL_TOOL];
 
           try {
-            liveSession = await liveAi.live.connect({
-              model: 'gemini-4-live',
-              config: {
-                responseModalities: [Modality.AUDIO],
-                speechConfig: {
-                  voiceConfig: {
-                    prebuiltVoiceConfig: { voiceName },
-                  },
-                },
-                inputAudioTranscription: {},
-                outputAudioTranscription: {},
-                tools: [{ functionDeclarations: liveTools }],
-                systemInstruction,
-              },
+            liveSession = new GemmaVoiceSession({
+              language,
+              voiceName,
+              systemInstruction,
+              tools: liveTools,
               callbacks: {
-                onmessage: (message: LiveServerMessage) => {
-                  // Handle native tool calls (save_inbound_booking & end_call) from Gemini Live
-                  for (const call of message.toolCall?.functionCalls ?? []) {
-                    if (call.name === 'save_inbound_booking' && activeRecord) {
-                      const rawArgs =
-                        call.args && typeof call.args === 'object'
-                          ? (call.args as Record<string, unknown>)
-                          : {};
+                isPlaybackActive: () => Date.now() < playbackDrainEndMs - 100,
+                onSpeechActivity: () => {
+                  const nowMs = Date.now();
+                  lastActivityAtMs = nowMs;
+                  if (nowMs >= playbackDrainEndMs - 200) {
+                    customerAudioActivityFrames += 1;
+                  }
+                },
+                onCustomerTranscript: (rawChunk) => {
+                  if (!rawChunk.trim()) return;
+                  lastActivityAtMs = Date.now();
+                  appendTurn('customer', rawChunk, false);
+                  currentTurnCustomerText = rawChunk.trim();
+                  latestCustomerText = currentTurnCustomerText;
+                  customerSpeechTurns += 1;
+                  customerAudioActivityFrames = 0;
+                  if (currentTurnAgentText) {
+                    currentTurnAgentText = '';
+                  }
+                  if (
+                    endCallPhase === 'active' &&
+                    !customerExplicitHangupRequested &&
+                    isCustomerExplicitHangupRequest(currentTurnCustomerText)
+                  ) {
+                    customerExplicitHangupRequested = true;
+                    const sidLabel = activeRecord?.callSid || 'unknown';
+                    console.log(
+                      `[Exotel Lifecycle] explicit_hangup_request_detected callSid=${sidLabel} text=${JSON.stringify(currentTurnCustomerText.slice(0, 120))}`
+                    );
+                    recordVoicebotEvent(
+                      'explicit_hangup_detected',
+                      `callSid=${sidLabel} text=${currentTurnCustomerText.slice(0, 80)}`
+                    );
+                    if (hangupFallbackTimer) {
+                      clearTimeout(hangupFallbackTimer);
+                    }
+                    hangupFallbackTimer = setTimeout(() => {
+                      if (
+                        isClosed ||
+                        endCallPhase === 'waiting_playback_completion' ||
+                        endCallPhase === 'closing'
+                      ) {
+                        return;
+                      }
+                      logConversationEnd('customer_requested_hangup', 'explicit_hangup_timeout');
+                      if (agentAudioSentInCurrentTurn || playbackDrainEndMs > Date.now()) {
+                        beginWaitingForGoodbyePlayback('customer_requested_hangup');
+                      } else {
+                        onGoodbyeAudioCompleted('safety_timeout');
+                      }
+                    }, 9_000);
+                  }
+                },
+                onAgentTranscriptDelta: (rawChunk) => {
+                  if (!rawChunk) return;
+                  appendTurn('agent', rawChunk, true);
+                  currentTurnAgentText = mergeTranscriptionChunk(currentTurnAgentText, rawChunk);
+                  latestAgentText = currentTurnAgentText.trim();
+                },
+                onInterrupted: () => {
+                  if (
+                    endCallPhase === 'active' &&
+                    !(customerExplicitHangupRequested && agentAudioSentInCurrentTurn)
+                  ) {
+                    pcmChunker.clear();
+                    playbackDrainEndMs = Date.now();
+                    agentAudioSentInCurrentTurn = false;
+                    if (exotelWs.readyState === WebSocket.OPEN && streamSid) {
+                      exotelWs.send(JSON.stringify({ event: 'clear', stream_sid: streamSid }));
+                    }
+                  }
+                },
+                onAudio24kChunk: (pcm24k) => {
+                  if (
+                    exotelWs.readyState === WebSocket.OPEN &&
+                    endCallPhase !== 'waiting_playback_completion' &&
+                    endCallPhase !== 'closing'
+                  ) {
+                    agentAudioSentInCurrentTurn = true;
+                    const pcmExotel = resamplePcm16(pcm24k, 24000, exotelSampleRate);
+                    for (const chunk of pcmChunker.push(pcmExotel)) {
+                      sendExotelAudioChunk(chunk);
+                    }
+                  }
+                },
+                onToolCall: (name, rawArgs) => {
+                  if (name === 'save_inbound_booking' && activeRecord) {
+                    try {
                       const bookingDetails = sanitizeInboundBookingPayload({
                         ...rawArgs,
                         customerName:
                           rawArgs.customer_name || rawArgs.customerName || activeRecord.customerName,
                         phone: activeRecord.phone,
                       });
-                      if (!bookingDetails) continue;
+                      if (!bookingDetails) {
+                        return { response: { status: 'ignored', message: 'Missing required booking fields.' } };
+                      }
                       const savedBooking = recordOrUpdateInboundBooking({
                         record: activeRecord,
                         details: bookingDetails,
@@ -4734,296 +5415,169 @@ async function startServer() {
                         'inbound_booking_saved',
                         `callSid=${activeRecord.callSid} customer=${savedBooking.customerName} item=${savedBooking.equipmentItem}`
                       );
-                      if (liveSession && call.id) {
-                        try {
-                          liveSession.sendToolResponse({
-                            functionResponses: [
-                              {
-                                id: call.id,
-                                name: call.name,
-                                response: {
-                                  status: 'saved',
-                                  booking_id: savedBooking.id,
-                                  customer_name: savedBooking.customerName,
-                                  equipment_item: savedBooking.equipmentItem,
-                                  details_or_quantity: savedBooking.detailsQuantity,
-                                  preferred_date_time: savedBooking.preferredDateTime,
-                                  booking_status: savedBooking.bookingStatus,
-                                  message:
-                                    'Booking has been saved successfully. Speak a clear, warm confirmation repeating the booked item and date/time in the customer’s language, and ask if they need anything else. Once they confirm they are done, say a short goodbye and call end_call.',
-                                },
-                              },
-                            ],
-                          });
-                        } catch {
-                          // ignore tool response send error
-                        }
-                      }
-                      continue;
+                      return {
+                        response: {
+                          status: 'saved',
+                          booking_id: savedBooking.id,
+                          customer_name: savedBooking.customerName,
+                          equipment_item: savedBooking.equipmentItem,
+                          details_or_quantity: savedBooking.detailsQuantity,
+                          preferred_date_time: savedBooking.preferredDateTime,
+                          booking_status: savedBooking.bookingStatus,
+                          message:
+                            'Booking has been saved successfully. Speak a clear, warm confirmation repeating the booked item and date/time in the customer’s language, and ask if they need anything else.',
+                        },
+                      };
+                    } catch (bookingErr) {
+                      console.warn(
+                        `[Exotel Voicebot WS] save_inbound_booking tool error for ${activeRecord.callSid}: ${
+                          bookingErr instanceof Error ? bookingErr.message : String(bookingErr)
+                        }`
+                      );
+                      return {
+                        response: {
+                          status: 'retry_details',
+                          message: 'Could not save booking yet. Politely re-confirm name, equipment, and date/time.',
+                        },
+                      };
                     }
+                  }
 
-                    if (call.name !== 'end_call') continue;
-                    const args = (call.args && typeof call.args === 'object' ? call.args : {}) as {
-                      reason?: unknown;
-                      closing_spoken?: unknown;
-                    };
+                  if (name === 'end_call') {
                     const reason =
-                      typeof args.reason === 'string' && args.reason.trim()
-                        ? args.reason.trim().slice(0, 64)
+                      typeof rawArgs.reason === 'string' && rawArgs.reason.trim()
+                        ? rawArgs.reason.trim().slice(0, 64)
                         : 'conversation_completed';
-                    const justFinishedSpeakingTurn =
-                      !agentAudioSentInCurrentTurn &&
-                      lastTurnSentAgentAudioAtMs > 0 &&
-                      Date.now() - lastTurnSentAgentAudioAtMs <= 3000;
-
                     logConversationEnd(reason, 'tool_call');
-
                     if (endCallPhase === 'active') {
-                      if (justFinishedSpeakingTurn) {
-                        // Closing audio turn already reached turnComplete; flush and wait for playback completion.
-                        beginWaitingForGoodbyePlayback(reason);
-                      } else if (agentAudioSentInCurrentTurn) {
-                        // Gemini Live emits toolCall mid-stream while remaining closing audio chunks are still arriving.
-                        // Keep streaming until turnComplete, then wait for Exotel playback drain and close cleanly.
-                        endCallPhase = 'awaiting_goodbye_turn';
-                        goodbyeSafetyTimer = setTimeout(() => {
-                          beginWaitingForGoodbyePlayback(reason);
-                        }, 6_000);
-                      } else {
-                        endCallPhase = 'awaiting_goodbye_turn';
-                        if (liveSession && call.id) {
-                          try {
-                            liveSession.sendToolResponse({
-                              functionResponses: [
-                                {
-                                  id: call.id,
-                                  name: call.name,
-                                  response: {
-                                    status: 'speak_closing_now',
-                                    message: `Speak ONE short polite closing sentence in ${language} now, then stop. Do not ask any questions.`,
-                                  },
-                                },
-                              ],
-                            });
-                          } catch {
-                            onGoodbyeAudioCompleted('safety_timeout');
-                            continue;
-                          }
-                        }
-                        goodbyeSafetyTimer = setTimeout(() => {
-                          if (agentAudioSentInCurrentTurn) {
-                            beginWaitingForGoodbyePlayback(reason);
-                          } else {
-                            onGoodbyeAudioCompleted('safety_timeout');
-                          }
-                        }, 8_000);
-                      }
+                      endCallPhase = 'awaiting_goodbye_turn';
                     }
+                    if (agentAudioSentInCurrentTurn || currentTurnAgentText.trim().length > 0) {
+                      return {
+                        response: {
+                          status: 'closing_after_audio',
+                          message: 'Closing sentence already provided. Do not add more words.',
+                        },
+                      };
+                    }
+                    return {
+                      response: {
+                        status: 'speak_closing_now',
+                        message: `Speak ONE short polite closing sentence in ${language} now, then stop. Do not ask any questions.`,
+                      },
+                    };
                   }
 
-                  const content = message.serverContent;
-                  if (!content) return;
-
-                  if (content.inputTranscription?.text) {
-                    const rawChunk = content.inputTranscription.text;
-                    if (rawChunk.trim()) {
-                      lastActivityAtMs = Date.now();
-                      appendTurn('customer', rawChunk, true);
-                      currentTurnCustomerText = mergeTranscriptionChunk(currentTurnCustomerText, rawChunk);
-                      latestCustomerText = currentTurnCustomerText.trim();
-                      if (currentTurnAgentText) {
-                        currentTurnAgentText = '';
-                      }
-                      // Sticky explicit hang-up detection: once the receiver asks to hang up / cut the call,
-                      // never let subsequent PSTN echo/noise overwrite the request, and arm a safety cutoff.
-                      if (
-                        endCallPhase === 'active' &&
-                        !customerExplicitHangupRequested &&
-                        isCustomerExplicitHangupRequest(currentTurnCustomerText)
-                      ) {
-                        customerExplicitHangupRequested = true;
-                        const sidLabel = activeRecord?.callSid || 'unknown';
-                        console.log(
-                          `[Exotel Lifecycle] explicit_hangup_request_detected callSid=${sidLabel} text=${JSON.stringify(currentTurnCustomerText.trim().slice(0, 120))}`
-                        );
-                        recordVoicebotEvent(
-                          'explicit_hangup_detected',
-                          `callSid=${sidLabel} text=${currentTurnCustomerText.trim().slice(0, 80)}`
-                        );
-                        if (hangupFallbackTimer) {
-                          clearTimeout(hangupFallbackTimer);
-                        }
-                        hangupFallbackTimer = setTimeout(() => {
-                          if (isClosed || endCallPhase === 'waiting_playback_completion' || endCallPhase === 'closing') {
-                            return;
-                          }
-                          logConversationEnd('customer_requested_hangup', 'explicit_hangup_timeout');
-                          if (agentAudioSentInCurrentTurn || playbackDrainEndMs > Date.now()) {
-                            beginWaitingForGoodbyePlayback('customer_requested_hangup');
-                          } else {
-                            onGoodbyeAudioCompleted('safety_timeout');
-                          }
-                        }, 9_000);
-                      }
-                    }
-                  }
-
-                  if (content.outputTranscription?.text) {
-                    const rawChunk = content.outputTranscription.text;
-                    if (rawChunk.trim()) {
-                      if (currentTurnCustomerText || customerAudioActivityFrames >= 3) {
-                        customerSpeechTurns += 1;
-                        if (currentTurnCustomerText.trim()) {
-                          latestCustomerText = currentTurnCustomerText.trim();
-                        }
-                        currentTurnCustomerText = '';
-                        customerAudioActivityFrames = 0;
-                      }
-                      appendTurn('agent', rawChunk, true);
-                      currentTurnAgentText = mergeTranscriptionChunk(currentTurnAgentText, rawChunk);
-                      latestAgentText = currentTurnAgentText.trim();
-                    }
-                  }
-
-                  if (content.interrupted) {
-                    // Do not let PSTN echo/noise interrupt the agent's final goodbye after customer asked to hang up
-                    if (endCallPhase === 'active' && !(customerExplicitHangupRequested && agentAudioSentInCurrentTurn)) {
-                      pcmChunker.clear();
-                      playbackDrainEndMs = Date.now();
-                      agentAudioSentInCurrentTurn = false;
-                      if (exotelWs.readyState === WebSocket.OPEN && streamSid) {
-                        exotelWs.send(JSON.stringify({ event: 'clear', stream_sid: streamSid }));
-                      }
-                    }
-                  }
-
-                  for (const part of content.modelTurn?.parts ?? []) {
-                    if (
-                      part.inlineData?.data &&
-                      exotelWs.readyState === WebSocket.OPEN &&
-                      endCallPhase !== 'waiting_playback_completion' &&
-                      endCallPhase !== 'closing'
-                    ) {
-                      if (currentTurnCustomerText || customerAudioActivityFrames >= 3) {
-                        customerSpeechTurns += 1;
-                        if (currentTurnCustomerText) {
-                          latestCustomerText = currentTurnCustomerText;
-                        }
-                        currentTurnCustomerText = '';
-                        customerAudioActivityFrames = 0;
-                      }
-                      agentAudioSentInCurrentTurn = true;
-                      const pcm24k = Buffer.from(part.inlineData.data, 'base64');
-                      const pcmExotel = resamplePcm16(pcm24k, 24000, exotelSampleRate);
-                      for (const chunk of pcmChunker.push(pcmExotel)) {
-                        sendExotelAudioChunk(chunk);
-                      }
-                    }
-                  }
-
-                  if (content.turnComplete) {
-                    const tail = pcmChunker.flush();
-                    if (tail && endCallPhase !== 'waiting_playback_completion' && endCallPhase !== 'closing') {
-                      sendExotelAudioChunk(tail);
-                    }
-
-                    if (endCallPhase === 'awaiting_goodbye_turn') {
-                      // Only advance to playback drain after closing audio was actually produced in this turn
-                      if (agentAudioSentInCurrentTurn) {
-                        beginWaitingForGoodbyePlayback(endCallReason || 'conversation_completed');
-                      }
-                      return;
-                    }
-
-                    if (endCallPhase === 'active') {
-                      const transcriptCheck = detectConversationEndFromTranscript({
-                        latestCustomerText,
-                        latestAgentText,
-                        totalCustomerTurns: customerSpeechTurns,
-                        customerExplicitHangupRequested,
-                        agentAudioSent: agentAudioSentInCurrentTurn,
-                      });
-                      if (transcriptCheck.shouldEnd && transcriptCheck.reason) {
-                        logConversationEnd(
-                          transcriptCheck.reason,
-                          customerExplicitHangupRequested ? 'explicit_hangup_detector' : 'transcript_detector'
-                        );
-                        beginWaitingForGoodbyePlayback(transcriptCheck.reason);
-                        return;
-                      }
-                      // Normal turn finished: reset inactivity clock after queued audio drains
-                      lastActivityAtMs = Math.max(Date.now(), playbackDrainEndMs);
-                      if (agentAudioSentInCurrentTurn) {
-                        lastTurnSentAgentAudioAtMs = Date.now();
-                      }
-                      agentAudioSentInCurrentTurn = false;
-                      currentTurnAgentText = '';
-                    }
-                  }
+                  return { response: { status: 'unknown_tool' } };
                 },
-                onerror: (err: unknown) => {
-                  const errMsg = err instanceof Error ? err.message : String(err || 'Gemini Live stream error');
-                  recordVoicebotEvent('gemini_error', errMsg);
-                  console.error('[Exotel Voicebot WS] Gemini error:', errMsg);
-                  if (activeRecord) activeRecord.error = errMsg;
-                },
-                onclose: (evt: unknown) => {
-                  const closeEvt = evt as { code?: number; reason?: string } | undefined;
-                  const detail = `code=${closeEvt?.code ?? 'unknown'} reason=${closeEvt?.reason || 'none'}`;
-                  recordVoicebotEvent('gemini_closed', detail);
-                  console.log(`[Exotel Voicebot WS] Gemini Live closed (${detail})`);
-                  if (activeRecord && closeEvt?.reason && endCallPhase === 'active') {
-                    activeRecord.error = `Gemini Live closed (${detail})`;
+                onTurnComplete: ({ agentAudioSent }) => {
+                  const tail = pcmChunker.flush();
+                  if (
+                    tail &&
+                    endCallPhase !== 'waiting_playback_completion' &&
+                    endCallPhase !== 'closing'
+                  ) {
+                    sendExotelAudioChunk(tail);
                   }
-                  liveSession = null;
+
                   if (endCallPhase === 'awaiting_goodbye_turn') {
-                    if (agentAudioSentInCurrentTurn) {
-                      beginWaitingForGoodbyePlayback(endCallReason || 'gemini_closed_after_goodbye');
+                    if (agentAudioSent || agentAudioSentInCurrentTurn) {
+                      beginWaitingForGoodbyePlayback(endCallReason || 'conversation_completed');
                     } else {
                       onGoodbyeAudioCompleted('safety_timeout');
                     }
+                    return;
                   }
+
+                  if (endCallPhase === 'active') {
+                    const transcriptCheck = detectConversationEndFromTranscript({
+                      latestCustomerText,
+                      latestAgentText,
+                      totalCustomerTurns: customerSpeechTurns,
+                      customerExplicitHangupRequested,
+                      agentAudioSent: agentAudioSent || agentAudioSentInCurrentTurn,
+                    });
+                    if (transcriptCheck.shouldEnd && transcriptCheck.reason) {
+                      logConversationEnd(
+                        transcriptCheck.reason,
+                        customerExplicitHangupRequested
+                          ? 'explicit_hangup_detector'
+                          : 'transcript_detector'
+                      );
+                      beginWaitingForGoodbyePlayback(transcriptCheck.reason);
+                      return;
+                    }
+                    lastActivityAtMs = Math.max(Date.now(), playbackDrainEndMs);
+                    if (agentAudioSent || agentAudioSentInCurrentTurn) {
+                      lastTurnSentAgentAudioAtMs = Date.now();
+                    }
+                    agentAudioSentInCurrentTurn = false;
+                    currentTurnAgentText = '';
+                  }
+                },
+                onWarning: (warnMsg) => {
+                  recordVoicebotEvent('gemma_voice_warning', warnMsg);
+                  console.warn('[Exotel Voicebot WS] Audio pipeline degraded:', warnMsg);
+                },
+                onError: (errMsg) => {
+                  recordVoicebotEvent('gemma_voice_error', errMsg);
+                  console.error('[Exotel Voicebot WS] Gemma Voice error:', errMsg);
+                  if (activeRecord) activeRecord.error = errMsg;
                 },
               },
             });
 
             connectingLive = false;
             if (isClosed) {
-              try {
-                liveSession.close();
-              } catch {
-                // ignore
-              }
+              liveSession.close();
               liveSession = null;
               return;
             }
 
-            recordVoicebotEvent('gemini_connected', `Gemini Live connected (${language}, ${voiceName})`);
-            console.log(`[Exotel Voicebot WS] Gemini Live connected (${language}, ${voiceName})`);
+            recordVoicebotEvent(
+              'gemma_voice_connected',
+              `Gemma 4 (${gemmaCfg.voiceModel}) + STT (${gemmaCfg.sttModel}) + TTS (${gemmaCfg.ttsModel}) ready (${language}, ${voiceName})`
+            );
+            console.log(
+              `[Exotel Voicebot WS] Gemma 4 Voice pipeline connected (${gemmaCfg.voiceModel} / ${language} / ${voiceName})`
+            );
 
-            // Flush any caller audio frames buffered while Gemini Live was connecting
+            // Flush any caller audio frames buffered while pipeline initialized
             while (pendingInboundAudio.length > 0) {
               const queued = pendingInboundAudio.shift();
-              if (queued) forwardExotelMediaToGemini(queued);
+              if (queued) forwardExotelMediaToGemma(queued);
             }
 
-            liveSession.sendRealtimeInput({
-              text: isInboundCall
+            const exotelFallbackGreeting = isInboundCall
+              ? (activeRecord.inboundGreeting?.trim() || getDefaultInboundGreetingForLanguage(language))
+              : buildOutboundFallbackGreetingText({
+                  language,
+                  studentName: customerName,
+                  basePrompt,
+                });
+
+            liveSession.start(
+              isInboundCall
                 ? buildInboundGreetingInstruction({
                     language,
                     inboundGreeting: activeRecord.inboundGreeting,
                   })
-                : buildLanguageGreetingInstruction(language, customerName),
-            });
-          } catch (geminiErr) {
+                : buildOutboundGreetingPrompt({
+                    language,
+                    studentName: customerName,
+                    basePrompt,
+                  }),
+              exotelFallbackGreeting
+            );
+          } catch (voiceErr) {
             connectingLive = false;
             const errMsg =
-              geminiErr instanceof Error ? geminiErr.message : 'Failed to connect Gemini Live';
-            recordVoicebotEvent('gemini_connect_failed', errMsg);
-            console.error('[Exotel Voicebot WS] Gemini connect failed:', errMsg);
+              voiceErr instanceof Error ? voiceErr.message : 'Failed to initialize Gemma 4 Voice pipeline';
+            recordVoicebotEvent('gemma_connect_failed', errMsg);
+            console.error('[Exotel Voicebot WS] Gemma connect failed:', errMsg);
             if (activeRecord) activeRecord.error = errMsg;
             if (exotelWs.readyState === WebSocket.OPEN) {
-              exotelWs.close(1011, 'Gemini Live initialization failed');
+              exotelWs.close(1011, 'Gemma 4 voice initialization failed');
             }
           }
         } else if (eventType === 'media') {
@@ -5031,7 +5585,7 @@ async function startServer() {
           if (typeof payloadB64 === 'string' && payloadB64.length > 0) {
             inboundFrames += 1;
             if (liveSession) {
-              forwardExotelMediaToGemini(payloadB64);
+              forwardExotelMediaToGemma(payloadB64);
             } else if (connectingLive && pendingInboundAudio.length < 40) {
               pendingInboundAudio.push(payloadB64);
             }
@@ -5055,11 +5609,11 @@ async function startServer() {
     });
   });
 
-  // Live Interactive Browser Voice Demo (16kHz mic PCM <-> Gemini Live 24kHz audio)
+  // Live Interactive Browser Voice Demo (16kHz mic PCM <-> STT -> Gemma 4 -> TTS 24kHz audio)
   voiceDemoWss.on(
     'connection',
     async (clientWs: WebSocket, _req: http.IncomingMessage, record: InternalCallRecord) => {
-      let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+      let liveSession: GemmaVoiceSession | null = null;
       let isClosed = false;
       record.streamConnected = true;
       record.streamActive = true;
@@ -5197,9 +5751,7 @@ async function startServer() {
           agentAudioSentInCurrentTurn = false;
           currentTurnAgentText = '';
           try {
-            liveSession.sendRealtimeInput({
-              text: buildInactivityClosingInstruction(record.language),
-            });
+            liveSession.requestInactivityClosing(buildInactivityClosingInstruction(record.language));
           } catch {
             void completeDemoGoodbyeAndDisconnect('safety_timeout');
             return;
@@ -5217,53 +5769,123 @@ async function startServer() {
       }, 2_000);
 
       try {
+        const gemmaCfg = getGemmaRuntimeConfig();
+        if (!gemmaCfg.voiceConfigured) {
+          throw new Error('Gemma 4 voice engine is not configured on the server.');
+        }
+
         const isInboundDemo = record.callDirection === 'inbound';
-        const companyPart = record.company ? ` from ${record.company}` : '';
+        const verifiedDemoStudentName = resolveVerifiedStudentName(record.customerName);
         const systemInstruction = isInboundDemo
           ? buildInboundBookingSystemInstruction({
               language: record.language,
               inboundPrompt: record.systemPrompt,
               callerPhone: record.phone,
             })
-          : `${record.systemPrompt}\n\n` +
-            `Conversation language: ${record.language}. You are on a live outbound phone call with ${record.customerName}${companyPart}. ` +
-            `Speak naturally, politely, and concisely like a real Indian outbound calling representative. Wait for the customer to respond after your greeting.\n\n` +
-            buildCallTerminationInstruction(record.language);
+          : buildOutboundCounsellingSystemInstruction({
+              language: record.language,
+              basePrompt: record.systemPrompt,
+              student: {
+                name: verifiedDemoStudentName,
+                phone: record.phone,
+                email: record.email,
+                company: record.company,
+                location: record.location,
+                extraFields: record.extraFields,
+              },
+            });
 
         const demoTools: FunctionDeclaration[] = isInboundDemo
           ? [SAVE_INBOUND_BOOKING_TOOL, END_CALL_TOOL]
           : [END_CALL_TOOL];
 
-        liveSession = await liveAi.live.connect({
-          model: 'gemini-4-live',
-          config: {
-            responseModalities: [Modality.AUDIO],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: record.voiceName || 'Kore' },
-              },
-            },
-            inputAudioTranscription: {},
-            outputAudioTranscription: {},
-            tools: [{ functionDeclarations: demoTools }],
-            systemInstruction,
-          },
+        liveSession = new GemmaVoiceSession({
+          language: record.language,
+          voiceName: record.voiceName || 'Kore',
+          systemInstruction,
+          tools: demoTools,
           callbacks: {
-            onmessage: (message: LiveServerMessage) => {
-              // Handle native tool calls (save_inbound_booking & end_call) from Gemini Live
-              for (const call of message.toolCall?.functionCalls ?? []) {
-                if (call.name === 'save_inbound_booking') {
-                  const rawArgs =
-                    call.args && typeof call.args === 'object'
-                      ? (call.args as Record<string, unknown>)
-                      : {};
+            isPlaybackActive: () => Date.now() < playbackDrainEndMs - 100,
+            onSpeechActivity: () => {
+              const nowMs = Date.now();
+              lastActivityAtMs = nowMs;
+              if (nowMs >= playbackDrainEndMs - 200) {
+                customerAudioActivityFrames += 1;
+              }
+            },
+            onCustomerTranscript: (rawChunk) => {
+              if (!rawChunk.trim()) return;
+              lastActivityAtMs = Date.now();
+              appendTranscriptTurn(record, 'customer', rawChunk, { exactFragment: false });
+              currentTurnCustomerText = rawChunk.trim();
+              latestCustomerText = currentTurnCustomerText;
+              customerSpeechTurns += 1;
+              customerAudioActivityFrames = 0;
+              if (currentTurnAgentText) {
+                currentTurnAgentText = '';
+              }
+              sendJson({ type: 'transcript', transcript: record.transcript });
+              if (
+                endPhase === 'active' &&
+                !customerExplicitHangupRequested &&
+                isCustomerExplicitHangupRequest(currentTurnCustomerText)
+              ) {
+                customerExplicitHangupRequested = true;
+                if (hangupFallbackTimer) clearTimeout(hangupFallbackTimer);
+                hangupFallbackTimer = setTimeout(() => {
+                  if (
+                    isClosed ||
+                    endPhase === 'waiting_playback_completion' ||
+                    endPhase === 'closing'
+                  ) {
+                    return;
+                  }
+                  logDemoConversationEnd('customer_requested_hangup', 'explicit_hangup_timeout');
+                  if (agentAudioSentInCurrentTurn || playbackDrainEndMs > Date.now()) {
+                    beginDemoPlaybackWait('customer_requested_hangup');
+                  } else {
+                    void completeDemoGoodbyeAndDisconnect('safety_timeout');
+                  }
+                }, 9_000);
+              }
+            },
+            onAgentTranscriptDelta: (rawChunk) => {
+              if (!rawChunk) return;
+              appendTranscriptTurn(record, 'agent', rawChunk, { exactFragment: true });
+              currentTurnAgentText = mergeTranscriptionChunk(currentTurnAgentText, rawChunk);
+              latestAgentText = currentTurnAgentText.trim();
+              sendJson({ type: 'transcript', transcript: record.transcript });
+            },
+            onInterrupted: () => {
+              if (
+                endPhase === 'active' &&
+                !(customerExplicitHangupRequested && agentAudioSentInCurrentTurn)
+              ) {
+                playbackDrainEndMs = Date.now();
+                agentAudioSentInCurrentTurn = false;
+                sendJson({ type: 'interrupted' });
+              }
+            },
+            onAudio24kChunk: (pcm24k) => {
+              if (endPhase !== 'waiting_playback_completion' && endPhase !== 'closing') {
+                agentAudioSentInCurrentTurn = true;
+                const chunkMs = Math.round((pcm24k.byteLength / (24000 * 2)) * 1000);
+                playbackDrainEndMs = Math.max(Date.now(), playbackDrainEndMs) + chunkMs;
+                sendJson({ type: 'audio', data: Buffer.from(pcm24k).toString('base64') });
+              }
+            },
+            onToolCall: (name, rawArgs) => {
+              if (name === 'save_inbound_booking') {
+                try {
                   const bookingDetails = sanitizeInboundBookingPayload({
                     ...rawArgs,
                     customerName:
                       rawArgs.customer_name || rawArgs.customerName || record.customerName,
                     phone: record.phone,
                   });
-                  if (!bookingDetails) continue;
+                  if (!bookingDetails) {
+                    return { response: { status: 'ignored', message: 'Missing required booking fields.' } };
+                  }
                   const savedBooking = recordOrUpdateInboundBooking({
                     record,
                     details: bookingDetails,
@@ -5277,223 +5899,122 @@ async function startServer() {
                     type: 'booking_saved',
                     booking: savedBooking,
                   });
-                  if (liveSession && call.id) {
-                    try {
-                      liveSession.sendToolResponse({
-                        functionResponses: [
-                          {
-                            id: call.id,
-                            name: call.name,
-                            response: {
-                              status: 'saved',
-                              booking_id: savedBooking.id,
-                              customer_name: savedBooking.customerName,
-                              equipment_item: savedBooking.equipmentItem,
-                              details_or_quantity: savedBooking.detailsQuantity,
-                              preferred_date_time: savedBooking.preferredDateTime,
-                              booking_status: savedBooking.bookingStatus,
-                              message:
-                                'Booking has been saved successfully. Speak a clear, warm confirmation repeating the booked item and date/time in the customer’s language, and ask if they need anything else. Once they confirm they are done, say a short goodbye and call end_call.',
-                            },
-                          },
-                        ],
-                      });
-                    } catch {
-                      // ignore tool response send error
-                    }
-                  }
-                  continue;
+                  return {
+                    response: {
+                      status: 'saved',
+                      booking_id: savedBooking.id,
+                      customer_name: savedBooking.customerName,
+                      equipment_item: savedBooking.equipmentItem,
+                      details_or_quantity: savedBooking.detailsQuantity,
+                      preferred_date_time: savedBooking.preferredDateTime,
+                      booking_status: savedBooking.bookingStatus,
+                      message:
+                        'Booking has been saved successfully. Speak a clear, warm confirmation repeating the booked item and date/time in the customer’s language, and ask if they need anything else.',
+                    },
+                  };
+                } catch (bookingErr) {
+                  console.warn(
+                    `[Voice Demo WS] save_inbound_booking tool error for ${record.callSid}: ${
+                      bookingErr instanceof Error ? bookingErr.message : String(bookingErr)
+                    }`
+                  );
+                  return {
+                    response: {
+                      status: 'retry_details',
+                      message: 'Could not save booking yet. Politely re-confirm name, equipment, and date/time.',
+                    },
+                  };
                 }
+              }
 
-                if (call.name !== 'end_call') continue;
-                const args = (call.args && typeof call.args === 'object' ? call.args : {}) as {
-                  reason?: unknown;
-                };
+              if (name === 'end_call') {
                 const reason =
-                  typeof args.reason === 'string' && args.reason.trim()
-                    ? args.reason.trim().slice(0, 64)
+                  typeof rawArgs.reason === 'string' && rawArgs.reason.trim()
+                    ? rawArgs.reason.trim().slice(0, 64)
                     : 'conversation_completed';
-                const justFinishedSpeakingTurn =
-                  !agentAudioSentInCurrentTurn &&
-                  lastTurnSentAgentAudioAtMs > 0 &&
-                  Date.now() - lastTurnSentAgentAudioAtMs <= 3000;
-
                 logDemoConversationEnd(reason, 'tool_call');
-
                 if (endPhase === 'active') {
-                  if (justFinishedSpeakingTurn) {
-                    beginDemoPlaybackWait(reason);
-                  } else if (agentAudioSentInCurrentTurn) {
-                    // Wait for turnComplete so remaining closing audio chunks finish streaming before signaling 'ending'
-                    endPhase = 'awaiting_goodbye_turn';
-                    goodbyeSafetyTimer = setTimeout(() => {
-                      beginDemoPlaybackWait(reason);
-                    }, 6_000);
-                  } else {
-                    endPhase = 'awaiting_goodbye_turn';
-                    if (liveSession && call.id) {
-                      try {
-                        liveSession.sendToolResponse({
-                          functionResponses: [
-                            {
-                              id: call.id,
-                              name: call.name,
-                              response: {
-                                status: 'speak_closing_now',
-                                message: `Speak ONE short polite closing sentence in ${record.language} now, then stop. Do not ask any questions.`,
-                              },
-                            },
-                          ],
-                        });
-                      } catch {
-                        void completeDemoGoodbyeAndDisconnect('safety_timeout');
-                        continue;
-                      }
-                    }
-                    goodbyeSafetyTimer = setTimeout(() => {
-                      if (agentAudioSentInCurrentTurn) {
-                        beginDemoPlaybackWait(reason);
-                      } else {
-                        void completeDemoGoodbyeAndDisconnect('safety_timeout');
-                      }
-                    }, 8_000);
-                  }
+                  endPhase = 'awaiting_goodbye_turn';
                 }
+                if (agentAudioSentInCurrentTurn || currentTurnAgentText.trim().length > 0) {
+                  return {
+                    response: {
+                      status: 'closing_after_audio',
+                      message: 'Closing sentence already provided. Do not add more words.',
+                    },
+                  };
+                }
+                return {
+                  response: {
+                    status: 'speak_closing_now',
+                    message: `Speak ONE short polite closing sentence in ${record.language} now, then stop. Do not ask any questions.`,
+                  },
+                };
               }
 
-              const content = message.serverContent;
-              if (!content) return;
-
-              if (content.inputTranscription?.text) {
-                const rawChunk = content.inputTranscription.text;
-                if (rawChunk.trim()) {
-                  lastActivityAtMs = Date.now();
-                  appendTranscriptTurn(record, 'customer', rawChunk, { exactFragment: true });
-                  currentTurnCustomerText = mergeTranscriptionChunk(currentTurnCustomerText, rawChunk);
-                  latestCustomerText = currentTurnCustomerText.trim();
-                  if (currentTurnAgentText) {
-                    currentTurnAgentText = '';
-                  }
-                  sendJson({ type: 'transcript', transcript: record.transcript });
-                  if (
-                    endPhase === 'active' &&
-                    !customerExplicitHangupRequested &&
-                    isCustomerExplicitHangupRequest(currentTurnCustomerText)
-                  ) {
-                    customerExplicitHangupRequested = true;
-                    if (hangupFallbackTimer) clearTimeout(hangupFallbackTimer);
-                    hangupFallbackTimer = setTimeout(() => {
-                      if (isClosed || endPhase === 'waiting_playback_completion' || endPhase === 'closing') {
-                        return;
-                      }
-                      logDemoConversationEnd('customer_requested_hangup', 'explicit_hangup_timeout');
-                      if (agentAudioSentInCurrentTurn || playbackDrainEndMs > Date.now()) {
-                        beginDemoPlaybackWait('customer_requested_hangup');
-                      } else {
-                        void completeDemoGoodbyeAndDisconnect('safety_timeout');
-                      }
-                    }, 9_000);
-                  }
-                }
-              }
-              if (content.outputTranscription?.text) {
-                const rawChunk = content.outputTranscription.text;
-                if (rawChunk.trim()) {
-                  if (currentTurnCustomerText || customerAudioActivityFrames >= 3) {
-                    customerSpeechTurns += 1;
-                    if (currentTurnCustomerText.trim()) {
-                      latestCustomerText = currentTurnCustomerText.trim();
-                    }
-                    currentTurnCustomerText = '';
-                    customerAudioActivityFrames = 0;
-                  }
-                  appendTranscriptTurn(record, 'agent', rawChunk, { exactFragment: true });
-                  currentTurnAgentText = mergeTranscriptionChunk(currentTurnAgentText, rawChunk);
-                  latestAgentText = currentTurnAgentText.trim();
-                  sendJson({ type: 'transcript', transcript: record.transcript });
-                }
-              }
-              if (content.interrupted) {
-                if (endPhase === 'active' && !(customerExplicitHangupRequested && agentAudioSentInCurrentTurn)) {
-                  playbackDrainEndMs = Date.now();
-                  agentAudioSentInCurrentTurn = false;
-                  sendJson({ type: 'interrupted' });
-                }
-              }
-
-              for (const part of content.modelTurn?.parts ?? []) {
-                if (
-                  part.inlineData?.data &&
-                  endPhase !== 'waiting_playback_completion' &&
-                  endPhase !== 'closing'
-                ) {
-                  if (currentTurnCustomerText || customerAudioActivityFrames >= 3) {
-                    customerSpeechTurns += 1;
-                    if (currentTurnCustomerText) {
-                      latestCustomerText = currentTurnCustomerText;
-                    }
-                    currentTurnCustomerText = '';
-                    customerAudioActivityFrames = 0;
-                  }
-                  agentAudioSentInCurrentTurn = true;
-                  const pcmBytesLen = Buffer.from(part.inlineData.data, 'base64').byteLength;
-                  const chunkMs = Math.round((pcmBytesLen / (24000 * 2)) * 1000);
-                  playbackDrainEndMs = Math.max(Date.now(), playbackDrainEndMs) + chunkMs;
-                  sendJson({ type: 'audio', data: part.inlineData.data });
-                }
-              }
-
-              if (content.turnComplete) {
-                if (endPhase === 'awaiting_goodbye_turn') {
-                  if (agentAudioSentInCurrentTurn) {
-                    beginDemoPlaybackWait(endReason || 'conversation_completed');
-                  }
-                  return;
-                }
-
-                if (endPhase === 'active') {
-                  const transcriptCheck = detectConversationEndFromTranscript({
-                    latestCustomerText,
-                    latestAgentText,
-                    totalCustomerTurns: customerSpeechTurns,
-                    customerExplicitHangupRequested,
-                    agentAudioSent: agentAudioSentInCurrentTurn,
-                  });
-                  if (transcriptCheck.shouldEnd && transcriptCheck.reason) {
-                    logDemoConversationEnd(
-                      transcriptCheck.reason,
-                      customerExplicitHangupRequested ? 'explicit_hangup_detector' : 'transcript_detector'
-                    );
-                    beginDemoPlaybackWait(transcriptCheck.reason);
-                    return;
-                  }
-                  lastActivityAtMs = Math.max(Date.now(), playbackDrainEndMs);
-                  if (agentAudioSentInCurrentTurn) {
-                    lastTurnSentAgentAudioAtMs = Date.now();
-                  }
-                  agentAudioSentInCurrentTurn = false;
-                  currentTurnAgentText = '';
-                }
-              }
+              return { response: { status: 'unknown_tool' } };
             },
-            onerror: (err: unknown) => {
-              const errMsg = err instanceof Error ? err.message : 'Gemini Live voice stream error';
-              console.error('[Voice Demo WS] Gemini error:', errMsg);
-              if (endPhase === 'active') {
-                record.error = errMsg;
-                sendJson({ type: 'error', message: errMsg });
+            onTurnComplete: ({ agentText, agentAudioSent }) => {
+              const hasCloudAudio = agentAudioSent || agentAudioSentInCurrentTurn;
+              let sentBrowserTtsFallback = false;
+              if (!hasCloudAudio && agentText.trim()) {
+                sentBrowserTtsFallback = true;
+                sendJson({
+                  type: 'tts_fallback',
+                  text: agentText.trim(),
+                  language: record.language,
+                });
               }
-            },
-            onclose: () => {
-              liveSession = null;
+
               if (endPhase === 'awaiting_goodbye_turn') {
-                if (agentAudioSentInCurrentTurn) {
-                  beginDemoPlaybackWait(endReason || 'gemini_closed_after_goodbye');
+                if (hasCloudAudio) {
+                  beginDemoPlaybackWait(endReason || 'conversation_completed');
+                } else if (sentBrowserTtsFallback) {
+                  playbackDrainEndMs = Math.max(Date.now() + 2600, playbackDrainEndMs);
+                  beginDemoPlaybackWait(endReason || 'conversation_completed');
                 } else {
                   void completeDemoGoodbyeAndDisconnect('safety_timeout');
                 }
-              } else if (!isClosed && endPhase === 'active') {
-                sendJson({ type: 'status', status: 'ended' });
+                return;
+              }
+
+              if (endPhase === 'active') {
+                const transcriptCheck = detectConversationEndFromTranscript({
+                  latestCustomerText,
+                  latestAgentText,
+                  totalCustomerTurns: customerSpeechTurns,
+                  customerExplicitHangupRequested,
+                  agentAudioSent: hasCloudAudio,
+                });
+                if (transcriptCheck.shouldEnd && transcriptCheck.reason) {
+                  logDemoConversationEnd(
+                    transcriptCheck.reason,
+                    customerExplicitHangupRequested
+                      ? 'explicit_hangup_detector'
+                      : 'transcript_detector'
+                  );
+                  if (sentBrowserTtsFallback) {
+                    playbackDrainEndMs = Math.max(Date.now() + 2600, playbackDrainEndMs);
+                  }
+                  beginDemoPlaybackWait(transcriptCheck.reason);
+                  return;
+                }
+                lastActivityAtMs = Math.max(Date.now(), playbackDrainEndMs);
+                if (hasCloudAudio) {
+                  lastTurnSentAgentAudioAtMs = Date.now();
+                }
+                agentAudioSentInCurrentTurn = false;
+                currentTurnAgentText = '';
+              }
+            },
+            onWarning: (warnMsg) => {
+              console.warn('[Voice Demo WS] Audio pipeline degraded (continuing with text/browser speech):', warnMsg);
+            },
+            onError: (errMsg) => {
+              console.error('[Voice Demo WS] Gemma Voice error:', errMsg);
+              if (endPhase === 'active') {
+                record.error = errMsg;
+                sendJson({ type: 'error', message: errMsg });
               }
             },
           },
@@ -5508,16 +6029,29 @@ async function startServer() {
           voiceName: record.voiceName,
         });
 
-        liveSession.sendRealtimeInput({
-          text: isInboundDemo
+        const demoFallbackGreeting = isInboundDemo
+          ? (record.inboundGreeting?.trim() || getDefaultInboundGreetingForLanguage(record.language))
+          : buildOutboundFallbackGreetingText({
+              language: record.language,
+              studentName: verifiedDemoStudentName,
+              basePrompt: record.systemPrompt,
+            });
+
+        liveSession.start(
+          isInboundDemo
             ? buildInboundGreetingInstruction({
                 language: record.language,
                 inboundGreeting: record.inboundGreeting,
               })
-            : buildLanguageGreetingInstruction(record.language, record.customerName),
-        });
+            : buildOutboundGreetingPrompt({
+                language: record.language,
+                studentName: verifiedDemoStudentName,
+                basePrompt: record.systemPrompt,
+              }),
+          demoFallbackGreeting
+        );
       } catch (err) {
-        const errMsg = err instanceof Error ? err.message : 'Unable to start Gemini Live voice session.';
+        const errMsg = err instanceof Error ? err.message : 'Unable to start Gemma 4 voice session.';
         record.error = errMsg;
         sendJson({ type: 'error', message: errMsg });
         await cleanupAndFinalize('Failed', 'init_failed');
@@ -5546,12 +6080,7 @@ async function startServer() {
                 customerAudioActivityFrames += 1;
               }
             }
-            liveSession.sendRealtimeInput({
-              audio: {
-                data: msg.data,
-                mimeType: 'audio/pcm;rate=16000',
-              },
-            });
+            liveSession.pushAudio16k(pcmBuf);
           } else if (
             msg.type === 'text' &&
             liveSession &&
@@ -5566,7 +6095,7 @@ async function startServer() {
               customerSpeechTurns += 1;
               appendTranscriptTurn(record, 'customer', clean);
               sendJson({ type: 'transcript', transcript: record.transcript });
-              liveSession.sendRealtimeInput({ text: clean });
+              liveSession.pushTextTurn(clean);
             }
           } else if (msg.type === 'playback_complete') {
             if (endPhase === 'waiting_playback_completion') {

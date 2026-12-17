@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { CheckCircle2, Loader2, Mic, MicOff, PhoneOff, Send, Volume2 } from 'lucide-react';
+import { CheckCircle2, Loader2, Mic, MicOff, PhoneOff, Send, Volume2, X } from 'lucide-react';
 import type {
   CallDirection,
   CallHistoryEntry,
@@ -49,7 +49,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
   const [connectionState, setConnectionState] = useState<
     'connecting' | 'live' | 'ending' | 'error'
   >('connecting');
-  const [statusNote, setStatusNote] = useState<string>('Connecting to Gemini Live voice...');
+  const [statusNote, setStatusNote] = useState<string>('Connecting to Gemma 4 voice...');
   const [micAvailable, setMicAvailable] = useState<boolean>(true);
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [micLevel, setMicLevel] = useState<number>(0);
@@ -71,6 +71,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
   const nextStartTimeRef = useRef<number>(0);
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+  const startedAtRef = useRef<number>(Date.now());
 
   useEffect(() => {
     isMutedRef.current = isMuted;
@@ -90,6 +91,13 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
     }
     activeSourcesRef.current.clear();
     nextStartTimeRef.current = 0;
+    try {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    } catch {
+      // ignore
+    }
     setAgentSpeaking(false);
   };
 
@@ -132,7 +140,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
     setStatusNote(
       isInbound
         ? 'Connecting to Inbound Booking AI voice...'
-        : 'Connecting to Gemini Live voice...'
+        : 'Connecting to Gemma 4 voice...'
     );
     setMicAvailable(true);
     setIsMuted(false);
@@ -146,6 +154,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
     setErrorMessage(null);
 
     const startedAt = Date.now();
+    startedAtRef.current = startedAt;
     const timer = window.setInterval(() => {
       setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
     }, 1000);
@@ -281,6 +290,8 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
         const msg = JSON.parse(String(event.data)) as {
           type?: string;
           data?: string;
+          text?: string;
+          language?: string;
           message?: string;
           transcript?: CallTranscriptTurn[];
           booking?: InboundBookingRecord;
@@ -295,12 +306,36 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
           );
           void startMicCapture(ws);
         } else if (msg.type === 'audio' && typeof msg.data === 'string') {
+          setErrorMessage(null);
           scheduleOutputChunk(msg.data);
+        } else if (msg.type === 'tts_fallback' && typeof msg.text === 'string' && msg.text.trim()) {
+          setErrorMessage(null);
+          try {
+            if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+              window.speechSynthesis.cancel();
+              const utterance = new SpeechSynthesisUtterance(msg.text.trim());
+              utterance.lang = msg.language === 'English' ? 'en-IN' : 'hi-IN';
+              utterance.rate = 1.02;
+              utterance.onstart = () => setAgentSpeaking(true);
+              utterance.onend = () => {
+                if (activeSourcesRef.current.size === 0) setAgentSpeaking(false);
+              };
+              utterance.onerror = () => {
+                if (activeSourcesRef.current.size === 0) setAgentSpeaking(false);
+              };
+              setAgentSpeaking(true);
+              window.speechSynthesis.speak(utterance);
+            }
+          } catch {
+            // browser speech synthesis unavailable; transcript remains visible
+          }
         } else if (msg.type === 'interrupted') {
           stopAllPlayback();
         } else if (msg.type === 'transcript' && Array.isArray(msg.transcript)) {
+          setErrorMessage(null);
           setTranscript(msg.transcript);
         } else if (msg.type === 'booking_saved' && msg.booking) {
+          setErrorMessage(null);
           setSavedBooking(msg.booking);
           setStatusNote('Booking confirmed & saved — AI speaking confirmation...');
         } else if (msg.type === 'ending') {
@@ -324,7 +359,11 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
           }
         } else if (msg.type === 'error') {
           setErrorMessage(msg.message || 'Voice stream encountered an error.');
-          setConnectionState('error');
+          if (ws.readyState !== WebSocket.OPEN) {
+            setConnectionState('error');
+          } else {
+            setConnectionState((prev) => (prev === 'connecting' ? 'error' : prev));
+          }
         } else if (msg.type === 'finalized') {
           void completeSession(msg.historyEntry);
         }
@@ -340,8 +379,9 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
       }
     };
 
-    ws.onclose = () => {
-      if (endingRef.current && !finishedCalledRef.current) {
+    ws.onclose = (evt) => {
+      cleanupAudioHardware();
+      if ((endingRef.current || evt.code === 1000) && !finishedCalledRef.current) {
         void completeSession();
       }
     };
@@ -385,7 +425,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
         if (!finishedCalledRef.current && ws.readyState === WebSocket.OPEN) {
           ws.close();
         }
-      }, 20000);
+      }, 42000);
     } else if (!finishedCalledRef.current) {
       finishedCalledRef.current = true;
       void pollServerCallStatus(session.callSid).then((polled) =>
@@ -399,6 +439,43 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
           session.customer
         )
       );
+    }
+  };
+
+  const handleCloseModal = () => {
+    endingRef.current = true;
+    cleanupAudioHardware();
+
+    const ws = wsRef.current;
+    if (ws) {
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'end' }));
+        } catch {
+          // ignore
+        }
+      }
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    if (!finishedCalledRef.current) {
+      finishedCalledRef.current = true;
+      const fallbackEntry: CallHistoryEntry = {
+        ...session.initialEntry,
+        status: 'Completed',
+        durationSeconds: Math.max(
+          1,
+          Math.round((Date.now() - startedAtRef.current) / 1000) || elapsedSeconds
+        ),
+        summary: isInbound ? 'Inbound booking demo closed.' : 'Live voice demo closed.',
+      };
+      void onFinished(fallbackEntry, session.customer);
     }
   };
 
@@ -457,8 +534,19 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
             </div>
           </div>
 
-          <div className="font-mono text-sm font-semibold text-zinc-900 tabular-nums shrink-0">
-            {formatTimer(elapsedSeconds)}
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="font-mono text-sm font-semibold text-zinc-900 tabular-nums">
+              {formatTimer(elapsedSeconds)}
+            </span>
+            <button
+              type="button"
+              onClick={handleCloseModal}
+              aria-label="Close voice dialog"
+              title="Close"
+              className="rounded-md p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 transition-colors"
+            >
+              <X className="h-4 w-4" />
+            </button>
           </div>
         </div>
 
@@ -531,7 +619,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
             <div className="h-full flex flex-col items-center justify-center text-center py-8 space-y-1.5">
               <div className="text-xs font-medium text-zinc-700">
                 {connectionState === 'connecting'
-                  ? 'Starting live Gemini voice session...'
+                  ? 'Starting live Gemma 4 voice session...'
                   : 'Listening for live conversation...'}
               </div>
               <p className="text-xs text-zinc-500 max-w-sm">

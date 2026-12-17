@@ -18,6 +18,11 @@ import type {
   ExotelDiagnosticsResult,
   InterestedSheetSyncResult,
   SheetSyncResult,
+  WhatsAppAutomationConfig,
+  WhatsAppLogEntry,
+  WhatsAppProviderType,
+  WhatsAppStatusResponse,
+  WhatsAppTriggerSource,
 } from '../types/calling';
 import {
   buildGoogleProviderCustomParams,
@@ -356,6 +361,11 @@ export async function fetchServerCapabilities(): Promise<{
     subdomain: string;
     voicebotWsUrl: string;
   };
+  whatsapp?: {
+    configured: boolean;
+    provider: WhatsAppProviderType;
+    senderDisplay: string;
+  };
 }> {
   const token = await getIdentityBearerToken();
   const headers: Record<string, string> = {};
@@ -611,7 +621,8 @@ export type RealtimeServerEventType =
   | 'interest_updated'
   | 'inbound_call_started'
   | 'booking_saved'
-  | 'bookings_updated';
+  | 'bookings_updated'
+  | 'whatsapp_updated';
 
 export interface RealtimeServerEvent {
   type: RealtimeServerEventType;
@@ -719,6 +730,7 @@ export async function openRealtimeEventStream(
       );
       es.addEventListener('booking_saved', handleNamed('booking_saved') as EventListener);
       es.addEventListener('bookings_updated', handleNamed('bookings_updated') as EventListener);
+      es.addEventListener('whatsapp_updated', handleNamed('whatsapp_updated') as EventListener);
       es.onerror = () => {
         es.close();
         if (activeEs === es) activeEs = null;
@@ -743,3 +755,156 @@ export async function openRealtimeEventStream(
     }
   };
 }
+
+export async function fetchWhatsAppStatus(): Promise<WhatsAppStatusResponse | null> {
+  const token = await getIdentityBearerToken();
+  if (!token) return null;
+  const res = await fetch('/api/whatsapp/status', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) return null;
+  return (await res.json().catch(() => null)) as WhatsAppStatusResponse | null;
+}
+
+export async function saveWhatsAppConfig(
+  payload: Partial<WhatsAppAutomationConfig>
+): Promise<WhatsAppStatusResponse> {
+  const token = await getIdentityBearerToken();
+  if (!token) {
+    throw new Error('Sign in with Google to save WhatsApp automation settings.');
+  }
+  const res = await fetch('/api/whatsapp/config', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Unable to save WhatsApp settings (HTTP ${res.status})`);
+  }
+  return data as WhatsAppStatusResponse;
+}
+
+export async function draftWhatsAppTemplate(params: {
+  goal: string;
+  language: ConversationLanguage;
+  triggerType: 'bulk' | 'completed' | 'missed' | 'booking';
+}): Promise<string> {
+  const token = await getIdentityBearerToken();
+  if (!token) {
+    throw new Error('Sign in with Google to generate a WhatsApp message draft.');
+  }
+  const res = await fetch('/api/whatsapp/draft', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Unable to draft template (HTTP ${res.status})`);
+  }
+  return String(data.message || '');
+}
+
+export async function sendSingleWhatsApp(params: {
+  phone: string;
+  customerName: string;
+  messageText: string;
+  trigger?: WhatsAppTriggerSource;
+  manualDispatch?: boolean;
+  templateName?: string;
+  templateLanguageCode?: string;
+}): Promise<{
+  ok: boolean;
+  entry: WhatsAppLogEntry;
+  error?: string | null;
+  snapshot: WhatsAppStatusResponse;
+}> {
+  const token = await getIdentityBearerToken();
+  if (!token) {
+    throw new Error('Sign in with Google to send WhatsApp messages.');
+  }
+  const res = await fetch('/api/whatsapp/send', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && !data?.entry) {
+    throw new Error(data?.error || `WhatsApp send failed (HTTP ${res.status})`);
+  }
+  return data as {
+    ok: boolean;
+    entry: WhatsAppLogEntry;
+    error?: string | null;
+    snapshot: WhatsAppStatusResponse;
+  };
+}
+
+export async function sendBulkWhatsApp(params: {
+  recipients: Array<{
+    name: string;
+    phone: string;
+    company?: string;
+    location?: string;
+    course?: string;
+    summary?: string;
+    extraFields?: Record<string, string>;
+  }>;
+  messageTemplate: string;
+  delayMs?: number;
+  useApprovedTemplate?: boolean;
+  templateName?: string;
+  templateLanguageCode?: string;
+}): Promise<{
+  aborted: boolean;
+  sentCount: number;
+  failedCount: number;
+  skippedCount: number;
+  logs: WhatsAppLogEntry[];
+  snapshot: WhatsAppStatusResponse;
+}> {
+  const token = await getIdentityBearerToken();
+  if (!token) {
+    throw new Error('Sign in with Google to send bulk WhatsApp messages.');
+  }
+  const res = await fetch('/api/whatsapp/bulk-send', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Bulk WhatsApp failed (HTTP ${res.status})`);
+  }
+  return data as {
+    aborted: boolean;
+    sentCount: number;
+    failedCount: number;
+    skippedCount: number;
+    logs: WhatsAppLogEntry[];
+    snapshot: WhatsAppStatusResponse;
+  };
+}
+
+export async function stopBulkWhatsApp(): Promise<void> {
+  const token = await getIdentityBearerToken();
+  if (!token) return;
+  await fetch('/api/whatsapp/bulk-stop', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  }).catch(() => {});
+}
+

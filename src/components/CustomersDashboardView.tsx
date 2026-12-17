@@ -5,6 +5,7 @@ import {
   BarChart3,
   FileSpreadsheet,
   Loader2,
+  MessageSquare,
   Mic,
   PhoneCall,
   PhoneIncoming,
@@ -87,6 +88,8 @@ interface CustomersDashboardViewProps {
   };
   onOpenBookings?: () => void;
   onStartInboundDemo?: () => void;
+  onOpenWhatsAppAll?: () => void;
+  onOpenWhatsAppSingle?: (customer: SheetCustomer) => void;
 }
 
 const STATUS_STYLE: Record<CallStatus, string> = {
@@ -141,6 +144,8 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
   inboundSummary,
   onOpenBookings,
   onStartInboundDemo,
+  onOpenWhatsAppAll,
+  onOpenWhatsAppSingle,
 }) => {
   const [statusFilter, setStatusFilter] = useState<'ALL' | CallStatus>('ALL');
   const [groupFilter, setGroupFilter] = useState<'ALL' | MemberGender>('ALL');
@@ -539,6 +544,19 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
                 <PhoneCall className="h-3.5 w-3.5 text-zinc-600" />
                 Call All Women / Girls ({groupTargets.women.length})
               </button>
+
+              {onOpenWhatsAppAll && (
+                <button
+                  type="button"
+                  data-testid="btn-whatsapp-all"
+                  onClick={onOpenWhatsAppAll}
+                  disabled={!isSheetConnected || groupTargets.everyone.length === 0}
+                  className="inline-flex items-center gap-1.5 rounded-md border border-zinc-300 bg-white px-4 py-2 text-xs font-medium text-zinc-900 hover:bg-zinc-50 disabled:opacity-45 transition-colors whitespace-nowrap"
+                >
+                  <MessageSquare className="h-3.5 w-3.5 text-zinc-600" />
+                  WhatsApp All ({groupTargets.everyone.length})
+                </button>
+              )}
             </>
           )}
         </div>
@@ -930,6 +948,18 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
                           </div>
                         ) : (
                           <div className="inline-flex items-center justify-end gap-1.5">
+                            {onOpenWhatsAppSingle && customer.phoneValid && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenWhatsAppSingle(customer)}
+                                aria-label={`WhatsApp ${customer.name || customer.phone}`}
+                                title="Send WhatsApp message"
+                                className="inline-flex items-center gap-1 rounded-md border border-zinc-300 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 transition-colors"
+                              >
+                                <MessageSquare className="h-3 w-3" />
+                                WhatsApp
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() =>

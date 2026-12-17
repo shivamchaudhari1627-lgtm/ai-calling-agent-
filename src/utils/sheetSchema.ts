@@ -157,9 +157,27 @@ export function detectSheetColumns(rawHeaders: string[]): SheetColumnMap {
 
   const nameIndex = matchHeader(
     headers,
-    [/^customer\s*name$/, /^full\s*name$/, /^lead\s*name$/, /^name$/, /customer.*name/, /\bname\b/],
+    [
+      /^student(?:'?s)?\s*(?:full\s*)?name$/,
+      /^candidate(?:'?s)?\s*(?:full\s*)?name$/,
+      /^applicant(?:'?s)?\s*(?:full\s*)?name$/,
+      /^learner(?:'?s)?\s*(?:full\s*)?name$/,
+      /^customer\s*name$/,
+      /^full\s*name$/,
+      /^lead\s*name$/,
+      /^first\s*name$/,
+      /^name$/,
+      /(?:student|candidate|applicant|learner|customer|lead).*name/,
+      /^student$/,
+      /^candidate$/,
+      /^applicant$/,
+      /^(?!.*(?:father|mother|parent|guardian|school|college|university|institute|course|program|branch|city|state|country|counsel?lor|agent|company|org|user)).*\bname\b/,
+      /\bname\b/,
+    ],
     used
   );
+  const middleNameIndex = matchHeader(headers, [/^middle\s*name$/], used);
+  const lastNameIndex = matchHeader(headers, [/^last\s*name$/, /^surname$/, /^family\s*name$/], used);
   const phoneIndex = matchHeader(
     headers,
     [/^phone\s*number$/, /^mobile\s*number$/, /^phone$/, /^mobile$/, /phone|mobile|contact\s*no|whatsapp|tel/],
@@ -225,6 +243,8 @@ export function detectSheetColumns(rawHeaders: string[]): SheetColumnMap {
 
   return {
     nameIndex,
+    middleNameIndex,
+    lastNameIndex,
     phoneIndex,
     emailIndex,
     companyIndex,
@@ -237,7 +257,7 @@ export function detectSheetColumns(rawHeaders: string[]): SheetColumnMap {
     lastCalledIndex,
     durationIndex,
     extraColumns,
-  };
+  } as SheetColumnMap;
 }
 
 function evaluateDndAndConsent(
@@ -284,7 +304,18 @@ export function parseSheetValuesToCustomers(values: string[][]): {
     if (!hasAnyValue) continue;
 
     const getCell = (idx: number) => (idx >= 0 ? row[idx] ?? '' : '');
-    const name = getCell(columnMap.nameIndex);
+    const primaryName = getCell(columnMap.nameIndex);
+    const middleName =
+      (columnMap as { middleNameIndex?: number }).middleNameIndex !== undefined &&
+      (columnMap as { middleNameIndex?: number }).middleNameIndex! >= 0
+        ? getCell((columnMap as { middleNameIndex?: number }).middleNameIndex!)
+        : '';
+    const lastName =
+      (columnMap as { lastNameIndex?: number }).lastNameIndex !== undefined &&
+      (columnMap as { lastNameIndex?: number }).lastNameIndex! >= 0
+        ? getCell((columnMap as { lastNameIndex?: number }).lastNameIndex!)
+        : '';
+    const name = [primaryName, middleName, lastName].filter(Boolean).join(' ').trim();
     const rawPhone = getCell(columnMap.phoneIndex);
     const email = getCell(columnMap.emailIndex);
     const company = getCell(columnMap.companyIndex);
@@ -400,30 +431,45 @@ export function validateCustomerCallEligibility(
   return { eligible: true, requiresRetryAuth: false };
 }
 
+export function isLegacyGenericOutboundPrompt(prompt: string): boolean {
+  const clean = (prompt || '').trim();
+  return (
+    clean.includes('विनम्र और पेशेवर हिंदी आउटबाउंड कॉलिंग असिस्टेंट हैं। ग्राहक का नाम लेकर सम्मानपूर्वक नमस्ते कहें') ||
+    clean.includes('You are a polite, concise outbound calling assistant speaking clear Indian English.') ||
+    clean.includes('You are a polite, natural Hinglish outbound calling assistant for Indian customers.')
+  );
+}
+
 /**
- * Builds the default conversational system prompt for Hindi, English, or Hinglish outbound calls.
+ * Builds the default conversational system prompt for Parul University Admission Counselling
+ * in Hindi, English, or Hinglish.
  */
 export function getDefaultPromptForLanguage(language: ConversationLanguage): string {
   if (language === 'Hindi') {
     return (
-      'आप एक विनम्र और पेशेवर हिंदी आउटबाउंड कॉलिंग असिस्टेंट हैं। ' +
-      'ग्राहक का नाम लेकर सम्मानपूर्वक नमस्ते कहें, कॉल का उद्देश्य 1-2 छोटे वाक्यों में बताएं, ' +
-      'और उनसे पूछें कि क्या वे अभी बात करने के लिए उपलब्ध हैं। ' +
-      'अगर ग्राहक व्यस्त हों या कॉल न चाहते हों, तो तुरंत विनम्रता से धन्यवाद कहकर कॉल समाप्त करें।'
+      'आप पारुल यूनिवर्सिटी (Parul University, वडोदरा) की एक विनम्र, मददगार एडमिशन काउंसलर हैं। ' +
+      'गूगल शीट से लिए गए छात्र के सही नाम का उपयोग करके सम्मानपूर्वक नमस्ते करें और पूछें कि क्या अभी बात करने के लिए 1-2 मिनट का समय है। ' +
+      'एक बार में केवल एक छोटा सवाल पूछें — छात्र की 12वीं/ग्रेजुएशन स्ट्रीम, करियर इंटरेस्ट और पसंदीदा कोर्स को ध्यान से समझें और उसी के अनुसार पारुल यूनिवर्सिटी के उपयुक्त कोर्स सुझाएं। ' +
+      'एक ही सवाल या बात कभी दोबारा न दोहराएं। पारुल यूनिवर्सिटी की फीस, कटऑफ, स्कॉलरशिप या प्लेसमेंट के कोई भी नंबर मन से न बनाएं; ' +
+      'अगर सटीक फीस या ब्रोशर मांगा जाए तो विनम्रता से कहें कि आधिकारिक ब्रोशर व फीस डिटेल एडमिशन टीम व्हाट्सएप या कॉलबैक पर साझा करेगी। ' +
+      'अगर छात्र व्यस्त हों या रुचि न दिखाएं या बातचीत पूरी हो जाए, तो विनम्र धन्यवाद कहकर कॉल समाप्त करें।'
     );
   }
   if (language === 'English') {
     return (
-      'You are a polite, concise outbound calling assistant speaking clear Indian English. ' +
-      'Greet the customer by name, briefly state the purpose of the call in 1-2 sentences, ' +
-      'and ask if this is a good time to talk. If the customer asks not to be called or is busy, ' +
-      'thank them politely and end the call promptly.'
+      'You are a warm, professional Admission Counsellor from Parul University (Vadodara, Gujarat). ' +
+      'Greet the student politely by their exact name from the Google Sheet and ask if they have a minute to talk about admission options. ' +
+      'Ask strictly ONE question at a time: listen carefully to their academic stream (12th/graduation) and career interests, respond directly to what they say, and recommend relevant Parul University programs accordingly. ' +
+      'Never repeat questions or sentences already covered. Never make up exact fees, cutoffs, scholarship percentages, or placement stats—if asked for exact figures, let them know the Parul University admissions team will share the official brochure and current fee details. ' +
+      'When the conversation is complete or the student is busy/not interested, thank them warmly and end the call politely.'
     );
   }
   return (
-    'You are a polite, natural Hinglish outbound calling assistant for Indian customers. ' +
-    'Greet the customer warmly by name in conversational Hinglish, share the purpose of the call in 1-2 short sentences, ' +
-    'and ask if they have a minute to speak. If they are busy or not interested, thank them politely and wrap up immediately.'
+    'Aap Parul University (Vadodara, Gujarat) ki polite aur helpful Admission Counsellor hain. ' +
+    'Google Sheet mein diye gaye student ke exact naam ke saath warmly Namaste bolein aur poochein ki kya abhi 1 minute baat karne ka sahi time hai. ' +
+    'Ek baar mein sirf EK chhota sawaal poochein: student ki 12th/graduation stream aur career interest ko dhyaan se samjhein aur uske hisaab se Parul University ke relevant courses suggest karein. ' +
+    'Pehle puchhe gaye sawaal ya sentences kabhi repeat mat karein. Parul University ki fees, cutoff, scholarship ya placement ke numbers kabhi khud se mat banayein — agar exact fee ya brochure detail poochein toh politely batayein ki official brochure aur fee sheet admissions team WhatsApp ya callback par share karegi. ' +
+    'Student busy ho, interested na ho, ya baat complete ho jaaye, toh politely thank you bolkar call end karein.'
   );
 }
 

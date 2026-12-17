@@ -12,6 +12,8 @@ export type MemberGender = 'male' | 'female' | 'unknown';
 
 export interface SheetColumnMap {
   nameIndex: number;
+  middleNameIndex?: number;
+  lastNameIndex?: number;
   phoneIndex: number;
   emailIndex: number;
   companyIndex: number;
@@ -214,6 +216,11 @@ export interface ServerCapabilities {
     subdomain: string;
     voicebotWsUrl: string;
   };
+  whatsapp?: {
+    configured: boolean;
+    provider: WhatsAppProviderType;
+    senderDisplay: string;
+  };
 }
 
 export interface SheetSyncResult {
@@ -238,3 +245,69 @@ export interface ExotelDiagnosticsResult {
   message: string;
   checkedAt: string;
 }
+
+export type WhatsAppProviderType = 'meta-cloud' | 'twilio' | 'webhook' | 'none';
+
+export type WhatsAppAudienceTarget =
+  | 'everyone'
+  | 'pending'
+  | 'completed'
+  | 'missed'
+  | 'interested'
+  | 'men'
+  | 'women';
+
+export type WhatsAppTriggerSource =
+  | 'bulk-campaign'
+  | 'post-call-completed'
+  | 'post-call-missed'
+  | 'post-call-interested'
+  | 'inbound-booking';
+
+export type WhatsAppDeliveryStatus = 'sent' | 'failed' | 'skipped' | 'manual-link';
+
+export interface WhatsAppAutomationConfig {
+  autoSendAfterCall: boolean;
+  sendOnCompleted: boolean;
+  sendOnMissed: boolean;
+  sendOnInterested: boolean;
+  sendOnInboundBooking: boolean;
+  respectDndColumn: boolean;
+  delayBetweenMessagesMs: number;
+  useApprovedTemplate: boolean;
+  templateName: string;
+  templateLanguageCode: string;
+  bulkTemplateText: string;
+  completedCallTemplate: string;
+  missedCallTemplate: string;
+  bookingConfirmTemplate: string;
+  updatedAt?: string;
+}
+
+export interface WhatsAppLogEntry {
+  id: string;
+  timestamp: string;
+  customerName: string;
+  phone: string;
+  trigger: WhatsAppTriggerSource;
+  provider: WhatsAppProviderType | 'wa-me';
+  status: WhatsAppDeliveryStatus;
+  messageText: string;
+  providerMessageId: string | null;
+  error: string | null;
+  callSid?: string | null;
+}
+
+export interface WhatsAppStatusResponse {
+  configured: boolean;
+  provider: WhatsAppProviderType;
+  senderDisplay: string;
+  config: WhatsAppAutomationConfig;
+  logs: WhatsAppLogEntry[];
+  stats: {
+    totalSent: number;
+    totalFailed: number;
+    postCallSent: number;
+  };
+}
+
