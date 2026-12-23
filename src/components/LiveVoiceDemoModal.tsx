@@ -49,7 +49,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
   const [connectionState, setConnectionState] = useState<
     'connecting' | 'live' | 'ending' | 'error'
   >('connecting');
-  const [statusNote, setStatusNote] = useState<string>('Connecting to Gemma 4 voice...');
+  const [statusNote, setStatusNote] = useState<string>('Connecting to AI voice...');
   const [micAvailable, setMicAvailable] = useState<boolean>(true);
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [micLevel, setMicLevel] = useState<number>(0);
@@ -140,7 +140,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
     setStatusNote(
       isInbound
         ? 'Connecting to Inbound Booking AI voice...'
-        : 'Connecting to Gemma 4 voice...'
+        : 'Connecting to Gemini AI voice...'
     );
     setMicAvailable(true);
     setIsMuted(false);
@@ -263,7 +263,6 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
         };
 
         source.connect(processor);
-        // Connect through a silent gain node so mic audio isn't echoed locally
         const silentGain = inputCtx.createGain();
         silentGain.gain.value = 0;
         processor.connect(silentGain);
@@ -327,7 +326,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
               window.speechSynthesis.speak(utterance);
             }
           } catch {
-            // browser speech synthesis unavailable; transcript remains visible
+            // ignore
           }
         } else if (msg.type === 'interrupted') {
           stopAllPlayback();
@@ -492,33 +491,33 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="live-voice-demo-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/50 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4"
     >
-      <div className="w-full max-w-2xl rounded-lg border border-zinc-200 bg-white flex flex-col max-h-[88vh]">
+      <div className="w-full max-w-2xl rounded-[20px] border border-black/8 dark:border-white/10 bg-white dark:bg-[#151517] shadow-[0_24px_70px_rgba(0,0,0,0.25)] flex flex-col max-h-[88vh] overflow-hidden">
         {/* Header */}
-        <div className="flex items-start justify-between gap-4 border-b border-zinc-200 px-5 py-4">
+        <div className="flex items-start justify-between gap-4 border-b border-black/6 dark:border-white/8 px-6 py-4">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <span
                 className={`inline-block h-2 w-2 rounded-full shrink-0 ${
                   connectionState === 'live'
-                    ? 'bg-emerald-600'
+                    ? 'bg-emerald-500'
                     : connectionState === 'error'
-                      ? 'bg-red-600'
-                      : 'bg-zinc-400 animate-pulse'
+                      ? 'bg-red-500'
+                      : 'bg-[#F2511F] animate-pulse'
                 }`}
               />
               <h2
                 id="live-voice-demo-title"
-                className="font-display text-sm font-semibold text-zinc-900 truncate"
+                className="font-display text-base font-semibold text-[#0B0B0C] dark:text-[#F5F5F7] truncate"
               >
                 {isInbound
                   ? `Inbound Booking Demo · ${callerDisplayName}`
                   : `Live AI Voice Call · ${callerDisplayName}`}
               </h2>
             </div>
-            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-zinc-500">
-              <span className="font-mono text-zinc-700 tabular-nums">
+            <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-[#8A8A8E]">
+              <span className="font-mono text-[#3A3A3C] dark:text-[#C7C7CC] tabular-nums">
                 {isInbound
                   ? `Caller ${callerDisplayPhone}`
                   : `Row #${session.customer?.rowNumber ?? 0} · ${callerDisplayPhone}`}
@@ -534,8 +533,8 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <span className="font-mono text-sm font-semibold text-zinc-900 tabular-nums">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <span className="font-mono text-sm font-semibold text-[#0B0B0C] dark:text-[#F5F5F7] tabular-nums">
               {formatTimer(elapsedSeconds)}
             </span>
             <button
@@ -543,7 +542,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
               onClick={handleCloseModal}
               aria-label="Close voice dialog"
               title="Close"
-              className="rounded-md p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 transition-colors"
+              className="rounded-full p-1.5 text-[#8A8A8E] hover:bg-black/5 dark:hover:bg-white/10 hover:text-[#0B0B0C] dark:hover:text-white transition-colors"
             >
               <X className="h-4 w-4" />
             </button>
@@ -551,14 +550,14 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
         </div>
 
         {/* Live Audio Activity Bar */}
-        <div className="border-b border-zinc-100 bg-zinc-50 px-5 py-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-2 text-xs text-zinc-700 min-w-0">
+        <div className="border-b border-black/6 dark:border-white/8 bg-[#FAF9F7] dark:bg-[#1D1D20] px-6 py-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-2 text-xs text-[#3A3A3C] dark:text-[#C7C7CC] min-w-0">
             {connectionState === 'connecting' || connectionState === 'ending' ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-zinc-900 shrink-0" />
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#F2511F] shrink-0" />
             ) : (
               <Volume2
                 className={`h-3.5 w-3.5 shrink-0 ${
-                  agentSpeaking ? 'text-emerald-700' : 'text-zinc-500'
+                  agentSpeaking ? 'text-[#F2511F]' : 'text-[#8A8A8E]'
                 }`}
               />
             )}
@@ -569,12 +568,12 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
 
           {micAvailable && connectionState === 'live' && (
             <div className="flex items-center gap-2 shrink-0">
-              <span className="text-[11px] text-zinc-500">
+              <span className="text-[11px] text-[#8A8A8E]">
                 {isMuted ? 'Mic muted' : 'Mic input'}
               </span>
-              <div className="h-1.5 w-24 rounded-full bg-zinc-200 overflow-hidden">
+              <div className="h-1.5 w-24 rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
                 <div
-                  className="h-full bg-zinc-900 transition-[width] duration-75"
+                  className="h-full bg-[#F2511F] transition-[width] duration-75"
                   style={{ width: `${Math.round(micLevel * 100)}%` }}
                 />
               </div>
@@ -582,25 +581,25 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
           )}
         </div>
 
-        {/* Instant Booking Confirmation Strip (when save_inbound_booking fires) */}
+        {/* Instant Booking Confirmation Strip */}
         {savedBooking && (
-          <div className="border-b border-emerald-200 bg-emerald-50 px-5 py-3 text-xs text-emerald-900 space-y-1">
-            <div className="flex items-center gap-1.5 font-semibold text-emerald-800">
+          <div className="border-b border-emerald-500/20 bg-emerald-500/10 px-6 py-3 text-xs text-emerald-800 dark:text-emerald-200 space-y-1">
+            <div className="flex items-center gap-1.5 font-semibold">
               <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
               <span>Booking Saved ({savedBooking.bookingStatus})</span>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-0.5 text-emerald-900/90">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-0.5 opacity-90">
               <div>
-                <span className="text-emerald-700">Customer:</span> {savedBooking.customerName}
+                <span className="font-medium">Customer:</span> {savedBooking.customerName}
               </div>
               <div>
-                <span className="text-emerald-700">Item:</span> {savedBooking.equipmentItem}
+                <span className="font-medium">Item:</span> {savedBooking.equipmentItem}
               </div>
               <div>
-                <span className="text-emerald-700">Details:</span> {savedBooking.detailsQuantity}
+                <span className="font-medium">Details:</span> {savedBooking.detailsQuantity}
               </div>
               <div>
-                <span className="text-emerald-700">Preferred Slot:</span>{' '}
+                <span className="font-medium">Preferred Slot:</span>{' '}
                 {savedBooking.preferredDateTime}
               </div>
             </div>
@@ -608,21 +607,21 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
         )}
 
         {/* Live Transcript */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 space-y-3 min-h-[220px] max-h-[340px]">
+        <div className="flex-1 overflow-y-auto px-6 py-4 space-y-3 min-h-[220px] max-h-[340px]">
           {errorMessage && (
-            <div className="rounded-md border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
+            <div className="rounded-[12px] border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
               {errorMessage}
             </div>
           )}
 
           {transcript.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-center py-8 space-y-1.5">
-              <div className="text-xs font-medium text-zinc-700">
+              <div className="text-xs font-medium text-[#0B0B0C] dark:text-[#F5F5F7]">
                 {connectionState === 'connecting'
-                  ? 'Starting live Gemma 4 voice session...'
+                  ? 'Starting live AI voice session...'
                   : 'Listening for live conversation...'}
               </div>
-              <p className="text-xs text-zinc-500 max-w-sm">
+              <p className="text-xs text-[#8A8A8E] max-w-sm">
                 {isInbound
                   ? `The AI booking desk greets you first in ${session.language}. Share your name, equipment/service, quantity/details, and preferred date & time—once confirmed, the booking saves automatically.`
                   : `The AI agent greets the customer first in ${session.language}. Speak into your microphone as the customer—or type a reply below—and the final summary will update your Google Sheet when you end the call.`}
@@ -636,17 +635,17 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
                   turn.speaker === 'agent' ? 'items-start' : 'items-end'
                 }`}
               >
-                <div className="flex items-center gap-2 text-[11px] text-zinc-400">
-                  <span className="font-medium text-zinc-600">
+                <div className="flex items-center gap-2 text-[11px] text-[#8A8A8E]">
+                  <span className="font-medium text-[#3A3A3C] dark:text-[#C7C7CC]">
                     {turn.speaker === 'agent' ? 'AI Agent' : callerDisplayName}
                   </span>
                   <span className="font-mono tabular-nums">{turn.timestamp}</span>
                 </div>
                 <div
-                  className={`max-w-[85%] rounded-lg px-3.5 py-2 text-sm leading-relaxed ${
+                  className={`max-w-[85%] rounded-[16px] px-4 py-2.5 text-sm leading-relaxed ${
                     turn.speaker === 'agent'
-                      ? 'border border-zinc-200 bg-zinc-50 text-zinc-900'
-                      : 'bg-zinc-900 text-white'
+                      ? 'border border-black/8 dark:border-white/10 bg-[#FAF9F7] dark:bg-[#1D1D20] text-[#0B0B0C] dark:text-[#F5F5F7]'
+                      : 'bg-[#0B0B0C] text-white dark:bg-white dark:text-[#0B0B0C]'
                   }`}
                 >
                   {turn.text}
@@ -660,7 +659,7 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
         {/* Optional Customer Text Reply Bar */}
         <form
           onSubmit={handleSendTypedReply}
-          className="border-t border-zinc-100 px-5 py-3 flex items-center gap-2 bg-white"
+          className="border-t border-black/6 dark:border-white/8 px-6 py-3 flex items-center gap-2.5 bg-white dark:bg-[#151517]"
         >
           <input
             type="text"
@@ -669,55 +668,60 @@ export const LiveVoiceDemoModal: React.FC<LiveVoiceDemoModalProps> = ({
             disabled={connectionState !== 'live'}
             placeholder={
               isInbound
-                ? 'Optional: type as the inbound caller (name, equipment, quantity, preferred time)...'
+                ? 'Optional: type as the inbound caller...'
                 : 'Optional: type a customer reply to test without microphone...'
             }
-            className="flex-1 rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-900 focus:outline-none disabled:bg-zinc-50"
+            className="vd-input flex-1 h-11 text-xs disabled:opacity-50"
           />
           <button
             type="submit"
             disabled={connectionState !== 'live' || !typedReply.trim()}
-            className="inline-flex items-center gap-1 rounded-md border border-zinc-300 bg-white px-3 py-1.5 text-xs font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-45 transition-colors"
+            className="vd-btn-secondary h-11 px-4 text-xs"
           >
             <Send className="h-3.5 w-3.5" />
-            Send
+            <span>Send</span>
           </button>
         </form>
 
         {/* Footer Controls */}
-        <div className="flex items-center justify-between gap-3 border-t border-zinc-200 bg-zinc-50/70 px-5 py-3.5 rounded-b-lg">
+        <div className="flex items-center justify-between gap-3 border-t border-black/6 dark:border-white/8 bg-[#FAF9F7] dark:bg-[#111113] px-6 py-4">
           <button
             type="button"
             onClick={() => setIsMuted((prev) => !prev)}
             disabled={!micAvailable || connectionState !== 'live'}
-            className="inline-flex items-center gap-1.5 rounded-md border border-zinc-300 bg-white px-3.5 py-2 text-xs font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-45 transition-colors"
+            className="vd-btn-secondary h-10 px-4 text-xs"
           >
-            {isMuted ? <MicOff className="h-3.5 w-3.5 text-red-600" /> : <Mic className="h-3.5 w-3.5" />}
-            {isMuted ? 'Unmute Mic' : 'Mute Mic'}
+            {isMuted ? (
+              <MicOff className="h-3.5 w-3.5 text-[#F2511F]" />
+            ) : (
+              <Mic className="h-3.5 w-3.5" />
+            )}
+            <span>{isMuted ? 'Unmute Mic' : 'Mute Mic'}</span>
           </button>
 
           <button
             type="button"
             onClick={handleEndCall}
             disabled={connectionState === 'ending'}
-            className="inline-flex items-center gap-1.5 rounded-md bg-red-700 px-4 py-2 text-xs font-medium text-white hover:bg-red-800 disabled:opacity-50 transition-colors"
+            className="inline-flex items-center gap-1.5 h-10 px-5 rounded-full bg-red-600 text-white text-xs font-medium hover:bg-red-700 disabled:opacity-50 transition-colors whitespace-nowrap"
           >
             {connectionState === 'ending' ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
               <PhoneOff className="h-3.5 w-3.5" />
             )}
-            {connectionState === 'ending'
-              ? isInbound
-                ? 'Saving Booking...'
-                : 'Saving to Sheet...'
-              : isInbound
-                ? 'End Call & Save Booking'
-                : 'End Call & Update Sheet'}
+            <span>
+              {connectionState === 'ending'
+                ? isInbound
+                  ? 'Saving Booking...'
+                  : 'Saving to Sheet...'
+                : isInbound
+                  ? 'End Call & Save Booking'
+                  : 'End Call & Update Sheet'}
+            </span>
           </button>
         </div>
       </div>
     </div>
   );
 };
-

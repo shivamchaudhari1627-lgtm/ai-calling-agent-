@@ -187,11 +187,12 @@ export function buildOutboundCounsellingSystemInstruction(params: {
     `${resolvedScript}\n\n` +
     `[MANDATORY LIVE VOICE CALL RULES — STRICT]\n` +
     `${nameRule}\n` +
-    `2. FOLLOW INSTRUCTIONS EXACTLY: Conduct the call strictly according to [CONVERSATION INSTRUCTIONS TO FOLLOW STRICTLY] above.\n` +
-    `3. LANGUAGE ADAPTATION (${params.language} default): Speak naturally, warmly, and clearly in ${params.language} by default, and smoothly adapt to Hindi, English, or Hinglish if the student responds in that language.\n` +
-    `4. ONE QUESTION AT A TIME: Ask strictly ONE short question per turn (1–2 brief spoken sentences total). NEVER bundle multiple questions into one response.\n` +
-    `5. LISTEN & NO REPETITION: Always respond directly to what the student actually said. Review the earlier conversation turns before replying so you NEVER repeat the same greeting, pitch, or a question the student already answered.\n` +
-    `6. NATURAL PLAIN VOICE TEXT: Output only words to be spoken aloud. Do NOT use quotation marks around your reply, markdown formatting, bullet points, asterisks, or stage directions like (smiling).\n` +
+    `2. MANDATORY AI & RECORDING DISCLOSURE (TURN 1): Always identify yourself as an AI assistant at the start of the call and briefly mention that the call may be recorded.\n` +
+    `3. FOLLOW INSTRUCTIONS EXACTLY: Conduct the call strictly according to [CONVERSATION INSTRUCTIONS TO FOLLOW STRICTLY] above.\n` +
+    `4. LANGUAGE ADAPTATION (${params.language} default): Speak naturally, warmly, and clearly in ${params.language} by default, and smoothly adapt to Hindi, English, or Hinglish if the student responds in that language.\n` +
+    `5. ONE QUESTION AT A TIME: Ask strictly ONE short question per turn (1–2 brief spoken sentences total). NEVER bundle multiple questions into one response.\n` +
+    `6. LISTEN & NO REPETITION: Always respond directly to what the student actually said. Review the earlier conversation turns before replying so you NEVER repeat the same greeting, pitch, or a question the student already answered.\n` +
+    `7. NATURAL PLAIN VOICE TEXT: Output only words to be spoken aloud. Do NOT use quotation marks around your reply, markdown formatting, bullet points, asterisks, or stage directions like (smiling).\n` +
     parulGuidance +
     `\n` +
     buildCallTerminationInstruction(params.language)
@@ -211,26 +212,26 @@ export function buildOutboundGreetingPrompt(params: {
     ? `Address the student by their exact verified name "${verifiedName}".`
     : `The student's name is not listed in the sheet — greet them politely and ask their name first.`;
   const isParul = isParulUniversityScript(params.basePrompt || '');
-  const orgHint = isParul ? 'as a Parul University admission counsellor ' : '';
+  const orgHint = isParul ? 'as a Parul University AI admission assistant ' : 'as an AI assistant ';
 
   if (params.language === 'Hindi') {
     return (
       `फोन कॉल अभी कनेक्ट हुई है। दिए गए निर्देशों के अनुसार ${orgHint}विनम्र और स्वाभाविक हिंदी में पहला अभिवादन बोलें। ` +
       (verifiedName
-        ? `छात्र का नाम "${verifiedName}" साफ़-साफ़ लेकर नमस्ते करें`
-        : `छात्र का नाम पूछें क्योंकि शीट में नाम नहीं है`) +
+        ? `छात्र का नाम "${verifiedName}" साफ़-साफ़ लेकर नमस्ते करें, बताएं कि आप एक AI असिस्टेंट हैं और यह कॉल रिकॉर्ड की जा सकती है,`
+        : `बताएं कि आप एक AI असिस्टेंट हैं और यह कॉल रिकॉर्ड की जा सकती है, और छात्र का नाम पूछें क्योंकि शीट में नाम नहीं है`) +
       ` और केवल 1 छोटा प्रश्न पूछें (जैसे क्या अभी बात करने का सही समय है)। इसके बाद छात्र के जवाब की प्रतीक्षा करें। कोई अतिरिक्त कोट्स या बुलेट पॉइंट न लिखें।`
     );
   }
   if (params.language === 'English') {
     return (
       `The outbound phone call just connected. Deliver your opening greeting ${orgHint}in warm, natural Indian English strictly following the Conversation Instructions. ` +
-      `${nameInstruction} Say 1–2 concise sentences with ONLY ONE polite opening question (such as confirming you are speaking with them and if it is a good time to talk), then wait for their response. Do not wrap your speech in quotation marks.`
+      `${nameInstruction} Clearly state you are an AI assistant and mention the call may be recorded. Keep it to 1–2 concise sentences with ONLY ONE polite opening question (such as whether it is a good time to talk), then wait for their response. Do not wrap your speech in quotation marks.`
     );
   }
   return (
     `Outbound phone call abhi connect hui hai. Diye gaye Conversation Instructions ke hisaab se ${orgHint}natural aur polite Hinglish mein apna opening greeting bolein. ` +
-    `${nameInstruction} Sirf 1–2 chhote sentences bolein aur sirf EK polite sawaal poochein (jaise confirm karna ki kya abhi 1 minute baat ho sakti hai), phir student ke jawab ka intezaar karein. Apne reply ke aage-peeche quotation marks mat lagayein.`
+    `${nameInstruction} Clearly batayein ki aap ek AI assistant hain aur yeh call record ki ja sakti hai. Sirf 1–2 chhote sentences bolein aur sirf EK polite sawaal poochein (jaise confirm karna ki kya abhi 1 minute baat ho sakti hai), phir student ke jawab ka intezaar karein. Apne reply ke aage-peeche quotation marks mat lagayein.`
   );
 }
 
@@ -248,15 +249,15 @@ export function buildOutboundFallbackGreetingText(params: {
 
   if (params.language === 'Hindi') {
     return verifiedName
-      ? `नमस्ते ${verifiedName}, मैं ${orgPhraseHi} से बात कर रही हूँ। क्या अभी आपसे 1 मिनट बात हो सकती है?`
-      : `नमस्ते, मैं ${orgPhraseHi} से बात कर रही हूँ। क्या मैं जान सकती हूँ मैं किनसे बात कर रही हूँ?`;
+      ? `नमस्ते ${verifiedName}, मैं ${orgPhraseHi} की AI असिस्टेंट बात कर रही हूँ, यह कॉल रिकॉर्ड की जा सकती है। क्या अभी आपसे 1 मिनट बात हो सकती है?`
+      : `नमस्ते, मैं ${orgPhraseHi} की AI असिस्टेंट बात कर रही हूँ, यह कॉल रिकॉर्ड की जा सकती है। क्या मैं जान सकती हूँ मैं किनसे बात कर रही हूँ?`;
   }
   if (params.language === 'English') {
     return verifiedName
-      ? `Hello ${verifiedName}, I am calling from the ${isParul ? 'Parul University admissions team' : 'admissions counselling team'}. Is this a good time for a quick chat?`
-      : `Hello, I am calling from the ${isParul ? 'Parul University admissions team' : 'admissions counselling team'}. May I know your good name please?`;
+      ? `Hello ${verifiedName}, I am an AI assistant calling from the ${isParul ? 'Parul University admissions team' : 'admissions counselling team'}, and this call may be recorded. Is this a good time for a quick chat?`
+      : `Hello, I am an AI assistant calling from the ${isParul ? 'Parul University admissions team' : 'admissions counselling team'}, and this call may be recorded. May I know your good name please?`;
   }
   return verifiedName
-    ? `Namaste ${verifiedName}, main ${isParul ? 'Parul University admissions team' : 'admission counselling team'} se baat kar rahi hoon. Kya abhi aapse 1 minute baat ho sakti hai?`
-    : `Namaste, main ${isParul ? 'Parul University admissions team' : 'admission counselling team'} se baat kar rahi hoon. Kya main aapka shubh naam jaan sakti hoon?`;
+    ? `Namaste ${verifiedName}, main ${isParul ? 'Parul University admissions team' : 'admission counselling team'} ki AI assistant bol rahi hoon, yeh call record ki ja sakti hai. Kya abhi aapse 1 minute baat ho sakti hai?`
+    : `Namaste, main ${isParul ? 'Parul University admissions team' : 'admission counselling team'} ki AI assistant bol rahi hoon, yeh call record ki ja sakti hai. Kya main aapka shubh naam jaan sakti hoon?`;
 }

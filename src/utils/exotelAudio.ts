@@ -429,18 +429,50 @@ export function isExotelVoicebotPath(pathname: string): boolean {
 }
 
 /**
+ * Redacts any `?secret=...` query parameter from a WebSocket URL before logging.
+ */
+export function redactWsSecret(wsUrl: string): string {
+  if (!wsUrl) return '';
+  try {
+    const parsed = new URL(wsUrl);
+    if (parsed.searchParams.has('secret')) {
+      parsed.searchParams.set('secret', 'REDACTED');
+    }
+    return parsed.toString();
+  } catch {
+    return wsUrl.replace(/([?&]secret=)[^&]+/gi, '$1REDACTED');
+  }
+}
+
+/**
  * Resolves the public `wss://` Voicebot WebSocket URL to return to Exotel Dynamic URL queries
  * or display in settings. Prefers explicit EXOTEL_VOICEBOT_WS_URL, then the incoming public HTTP host
  * (so externally hosted websites never leak a stale AI Studio preview URL), then APP_URL.
+ * When `wsSecret` is provided, automatically appends `?secret=<wsSecret>` so Exotel Dynamic URL mode authenticates.
  */
 export function resolveDynamicVoicebotWsUrl(params: {
   configuredWsUrl?: string;
   requestHost?: string;
   appUrl?: string;
+  wsSecret?: string;
 }): string {
+  const appendSecret = (urlStr: string): string => {
+    if (!urlStr) return '';
+    const secret = cleanEnvValue(params.wsSecret);
+    if (!secret) return urlStr;
+    try {
+      const parsed = new URL(urlStr);
+      parsed.searchParams.set('secret', secret);
+      return parsed.toString();
+    } catch {
+      const sep = urlStr.includes('?') ? '&' : '?';
+      return `${urlStr}${sep}secret=${encodeURIComponent(secret)}`;
+    }
+  };
+
   const explicitWs = cleanEnvValue(params.configuredWsUrl).replace(/\/+$/, '');
   if (/^wss?:\/\//i.test(explicitWs)) {
-    return explicitWs;
+    return appendSecret(explicitWs);
   }
 
   const rawHost = String(params.requestHost || '').split(',')[0].trim();
@@ -454,16 +486,16 @@ export function resolveDynamicVoicebotWsUrl(params: {
     /^ais-(?:dev|pre)-/i.test(safeHost);
 
   if (safeHost && !isLocalHost && !isAiStudioPreviewHost) {
-    return `wss://${safeHost}/exotel/media-stream`;
+    return appendSecret(`wss://${safeHost}/exotel/media-stream`);
   }
 
   const cleanAppUrl = cleanEnvValue(params.appUrl).replace(/\/+$/, '');
   if (cleanAppUrl) {
     const wsBase = cleanAppUrl.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
-    return `${wsBase}/exotel/media-stream`;
+    return appendSecret(`${wsBase}/exotel/media-stream`);
   }
 
-  return safeHost ? `wss://${safeHost}/exotel/media-stream` : '';
+  return safeHost ? appendSecret(`wss://${safeHost}/exotel/media-stream`) : '';
 }
 
 /**

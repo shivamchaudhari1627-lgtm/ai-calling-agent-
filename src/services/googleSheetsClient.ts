@@ -15,14 +15,26 @@ import type {
   CallHistoryEntry,
   CallStatus,
   ConversationLanguage,
+  EmailAutomationConfig,
+  EmailBroadcastJob,
+  EmailLogEntry,
+  EmailProviderType,
+  EmailSheetSyncInfo,
+  EmailStatusResponse,
+  EmailTriggerSource,
   ExotelDiagnosticsResult,
+  InboundUseCaseMode,
   InterestedSheetSyncResult,
   SheetSyncResult,
   WhatsAppAutomationConfig,
+  WhatsAppBroadcastJob,
   WhatsAppLogEntry,
   WhatsAppProviderType,
+  WhatsAppSheetSyncInfo,
   WhatsAppStatusResponse,
   WhatsAppTriggerSource,
+  WhatsAppWebSessionSnapshot,
+  WorkspaceSettings,
 } from '../types/calling';
 import {
   buildGoogleProviderCustomParams,
@@ -93,6 +105,7 @@ function setInMemoryAccessToken(token: string | null, expiresInSeconds: number =
 function buildConfiguredGoogleProvider(options?: {
   currentUserEmail?: string | null;
   forceAccountSelection?: boolean;
+  forceConsent?: boolean;
 }): GoogleAuthProvider {
   const provider = new GoogleAuthProvider();
   for (const scope of SCOPES) {
@@ -101,6 +114,7 @@ function buildConfiguredGoogleProvider(options?: {
   const customParams = buildGoogleProviderCustomParams({
     currentUserEmail: options?.currentUserEmail,
     forceAccountSelection: options?.forceAccountSelection,
+    forceConsent: options?.forceConsent,
   });
   if (Object.keys(customParams).length > 0) {
     provider.setCustomParameters(customParams);
@@ -132,6 +146,7 @@ export function initGoogleSheetsAuth(onSessionChange: SessionListener) {
 
 export async function signInWithGoogleSheets(options?: {
   forceAccountSelection?: boolean;
+  forceConsent?: boolean;
 }): Promise<{
   user: User;
   accessToken: string;
@@ -144,6 +159,7 @@ export async function signInWithGoogleSheets(options?: {
   const provider = buildConfiguredGoogleProvider({
     currentUserEmail: options?.forceAccountSelection ? null : currentEmail,
     forceAccountSelection: Boolean(options?.forceAccountSelection),
+    forceConsent: Boolean(options?.forceConsent),
   });
 
   // Invoke signInWithPopup synchronously inside the user click handler
@@ -227,46 +243,83 @@ export async function signOutGoogleSheets(): Promise<void> {
   emitSessionUpdate();
 }
 
+let pendingSheetsConsentPrompt = false;
+
 async function authedBackendFetch<T>(
   endpoint: string,
   payload: Record<string, unknown>,
   options?: { interactiveAuthFallback?: boolean }
 ): Promise<T> {
-  let token = await ensureSheetsAccessToken({
-    interactive: Boolean(options?.interactiveAuthFallback),
-  });
+  const existingCached = getCachedSheetsAccessToken();
+  const forceConsentOnNextInteractive = pendingSheetsConsentPrompt && !existingCached;
+  if (forceConsentOnNextInteractive) {
+    pendingSheetsConsentPrompt = false;
+  }
+
+  let token: string | null = existingCached;
+  if (!token && options?.interactiveAuthFallback) {
+    // Must invoke signInWithPopup synchronously before any await to prevent browser popup blocking
+    const res = await signInWithGoogleSheets({
+      forceAccountSelection: false,
+      forceConsent: forceConsentOnNextInteractive,
+    });
+    token = res.accessToken;
+  }
+
   if (!token) {
     throw new Error(
       auth.currentUser
-        ? 'Click "Sync Sheet" to resume Google Sheets access for your signed-in account.'
+        ? 'Click "Sync Now" to connect Google Sheets access for your signed-in account.'
         : 'Sign in with Google to access and sync your Google Sheet.'
     );
   }
 
+  const firebaseIdToken = auth.currentUser
+    ? await auth.currentUser.getIdToken().catch(() => null)
+    : null;
+
   const runRequest = async (bearer: string) => {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${bearer}`,
+      'Content-Type': 'application/json',
+    };
+    if (firebaseIdToken) {
+      headers['X-Firebase-Id-Token'] = firebaseIdToken;
+    }
     const res = await fetch(endpoint, {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${bearer}`,
-        'Content-Type': 'application/json',
-      },
+      headers,
       body: JSON.stringify(payload),
     });
     const data = await res.json().catch(() => ({}));
     return { res, data };
   };
 
-  let { res, data } = await runRequest(token);
+  const { res, data } = await runRequest(token);
 
-  // If the 1-hour OAuth access token expired mid-session, clear cache immediately and
-  // renew via Firebase OAuth on explicit user action.
-  if (res.status === 401) {
+  const isInsufficientScope =
+    Boolean(data?.requiresConsent) ||
+    (res.status === 403 &&
+      typeof data?.error === 'string' &&
+      /insufficient.*scope|insufficient authentication/i.test(data.error));
+
+  if (res.status === 401 || isInsufficientScope) {
     setInMemoryAccessToken(null);
-    if (options?.interactiveAuthFallback && auth.currentUser?.email) {
-      const reauthed = await signInWithGoogleSheets({ forceAccountSelection: false });
-      token = reauthed.accessToken;
-      ({ res, data } = await runRequest(token));
+    if (isInsufficientScope) {
+      pendingSheetsConsentPrompt = true;
     }
+    const fallbackMsg = isInsufficientScope
+      ? 'Google Sheets permission was not granted. Click "Sync Now" again and allow Google Sheets access in the popup.'
+      : 'Google Sheets session expired. Click "Sync Now" again to reconnect.';
+    const err = new Error(data?.error || fallbackMsg) as Error & {
+      status?: number;
+      requiresRetryAuth?: boolean;
+      historyEntry?: CallHistoryEntry;
+    };
+    err.status = res.status;
+    err.requiresRetryAuth = true;
+    err.historyEntry = data?.historyEntry;
+    throw err;
   }
 
   if (!res.ok) {
@@ -344,6 +397,9 @@ export async function updateSheetCallStatus(
     durationSeconds?: number;
     lastCalled?: string;
     callSid?: string;
+    leadTier?: string;
+    leadScore?: number;
+    dndBlocked?: boolean;
   },
   options?: { interactiveAuthFallback?: boolean }
 ): Promise<{ updated: boolean; updatedColumns: string[] }> {
@@ -360,10 +416,18 @@ export async function fetchServerCapabilities(): Promise<{
     callerId: string;
     subdomain: string;
     voicebotWsUrl: string;
+    dynamicVoicebotUrl?: string;
+    wsSecretConfigured?: boolean;
+    inboundEnabled?: boolean;
   };
   whatsapp?: {
     configured: boolean;
     provider: WhatsAppProviderType;
+    senderDisplay: string;
+  };
+  email?: {
+    configured: boolean;
+    provider: EmailProviderType;
     senderDisplay: string;
   };
 }> {
@@ -491,6 +555,10 @@ export async function ensureInterestedCustomersSheet(
 export interface InboundServerConfig {
   language: ConversationLanguage;
   voiceName: string;
+  inboundEnabled?: boolean;
+  inboundBusinessName?: string;
+  inboundUseCase?: InboundUseCaseMode;
+  inboundCatalogOrMenu?: string;
   inboundGreeting: string;
   inboundPrompt: string;
   updatedAt?: string;
@@ -510,6 +578,10 @@ export async function fetchInboundServerConfig(): Promise<InboundServerConfig | 
 export async function saveInboundServerConfig(payload: {
   language: ConversationLanguage;
   voiceName: string;
+  inboundEnabled?: boolean;
+  inboundBusinessName?: string;
+  inboundUseCase?: InboundUseCaseMode;
+  inboundCatalogOrMenu?: string;
   inboundGreeting: string;
   inboundPrompt: string;
 }): Promise<InboundServerConfig> {
@@ -581,6 +653,9 @@ export async function triggerInboundBookingDemoCall(params: {
   callerName?: string;
   language: ConversationLanguage;
   voiceName: string;
+  inboundBusinessName?: string;
+  inboundUseCase?: InboundUseCaseMode;
+  inboundCatalogOrMenu?: string;
   inboundGreeting: string;
   inboundPrompt: string;
   spreadsheetId?: string;
@@ -622,7 +697,11 @@ export type RealtimeServerEventType =
   | 'inbound_call_started'
   | 'booking_saved'
   | 'bookings_updated'
-  | 'whatsapp_updated';
+  | 'whatsapp_updated'
+  | 'whatsapp_connection'
+  | 'whatsapp_job_progress'
+  | 'email_updated'
+  | 'email_job_progress';
 
 export interface RealtimeServerEvent {
   type: RealtimeServerEventType;
@@ -634,6 +713,9 @@ export interface RealtimeServerEvent {
   bookingCaptured?: boolean;
   bookingSheetSynced?: boolean;
   categories?: string[];
+  whatsappWebSession?: WhatsAppWebSessionSnapshot;
+  whatsappJob?: WhatsAppBroadcastJob;
+  emailJob?: EmailBroadcastJob;
   at?: string;
 }
 
@@ -661,6 +743,27 @@ export async function openRealtimeEventStream(
   const handleNamed = (type: RealtimeServerEventType) => (e: MessageEvent) => {
     try {
       const parsed = JSON.parse(String(e.data || '{}')) as Record<string, unknown>;
+      if (type === 'whatsapp_connection') {
+        onEvent({
+          type,
+          whatsappWebSession: parsed as unknown as WhatsAppWebSessionSnapshot,
+        });
+        return;
+      }
+      if (type === 'whatsapp_job_progress') {
+        onEvent({
+          type,
+          whatsappJob: parsed as unknown as WhatsAppBroadcastJob,
+        });
+        return;
+      }
+      if (type === 'email_job_progress') {
+        onEvent({
+          type,
+          emailJob: parsed as unknown as EmailBroadcastJob,
+        });
+        return;
+      }
       onEvent({
         type,
         callSid: typeof parsed.callSid === 'string' ? parsed.callSid : undefined,
@@ -731,6 +834,16 @@ export async function openRealtimeEventStream(
       es.addEventListener('booking_saved', handleNamed('booking_saved') as EventListener);
       es.addEventListener('bookings_updated', handleNamed('bookings_updated') as EventListener);
       es.addEventListener('whatsapp_updated', handleNamed('whatsapp_updated') as EventListener);
+      es.addEventListener('whatsapp_connection', handleNamed('whatsapp_connection') as EventListener);
+      es.addEventListener(
+        'whatsapp_job_progress',
+        handleNamed('whatsapp_job_progress') as EventListener
+      );
+      es.addEventListener('email_updated', handleNamed('email_updated') as EventListener);
+      es.addEventListener(
+        'email_job_progress',
+        handleNamed('email_job_progress') as EventListener
+      );
       es.onerror = () => {
         es.close();
         if (activeEs === es) activeEs = null;
@@ -812,6 +925,78 @@ export async function draftWhatsAppTemplate(params: {
   return String(data.message || '');
 }
 
+export async function startWhatsAppQrLink(forceFreshQr: boolean = false): Promise<{
+  webSession: WhatsAppWebSessionSnapshot;
+  snapshot: WhatsAppStatusResponse;
+}> {
+  const token = await getIdentityBearerToken();
+  if (!token) {
+    throw new Error('Sign in with Google first to link your WhatsApp.');
+  }
+  const res = await fetch('/api/whatsapp/link/start', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ forceFreshQr }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Unable to start WhatsApp QR link (HTTP ${res.status})`);
+  }
+  return data as {
+    webSession: WhatsAppWebSessionSnapshot;
+    snapshot: WhatsAppStatusResponse;
+  };
+}
+
+export async function disconnectWhatsAppLink(): Promise<{
+  webSession: WhatsAppWebSessionSnapshot;
+  snapshot: WhatsAppStatusResponse;
+}> {
+  const token = await getIdentityBearerToken();
+  if (!token) {
+    throw new Error('Sign in with Google first to disconnect WhatsApp.');
+  }
+  const res = await fetch('/api/whatsapp/link/disconnect', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Unable to disconnect WhatsApp (HTTP ${res.status})`);
+  }
+  return data as {
+    webSession: WhatsAppWebSessionSnapshot;
+    snapshot: WhatsAppStatusResponse;
+  };
+}
+
+export async function syncWhatsAppLogsSheet(spreadsheetId: string): Promise<
+  WhatsAppSheetSyncInfo & {
+    inserted: number;
+    updated: number;
+    snapshot: WhatsAppStatusResponse;
+  }
+> {
+  return authedBackendFetch<
+    WhatsAppSheetSyncInfo & {
+      inserted: number;
+      updated: number;
+      snapshot: WhatsAppStatusResponse;
+    }
+  >(
+    '/api/sheets/whatsapp-logs/sync',
+    { spreadsheetId },
+    { interactiveAuthFallback: true }
+  );
+}
+
 export async function sendSingleWhatsApp(params: {
   phone: string;
   customerName: string;
@@ -820,6 +1005,8 @@ export async function sendSingleWhatsApp(params: {
   manualDispatch?: boolean;
   templateName?: string;
   templateLanguageCode?: string;
+  spreadsheetId?: string;
+  dndBlocked?: boolean;
 }): Promise<{
   ok: boolean;
   entry: WhatsAppLogEntry;
@@ -858,22 +1045,28 @@ export async function sendBulkWhatsApp(params: {
     location?: string;
     course?: string;
     summary?: string;
+    dndBlocked?: boolean;
     extraFields?: Record<string, string>;
   }>;
+  audienceLabel?: string;
   messageTemplate: string;
   delayMs?: number;
+  spreadsheetId?: string;
   useApprovedTemplate?: boolean;
   templateName?: string;
   templateLanguageCode?: string;
 }): Promise<{
-  aborted: boolean;
-  sentCount: number;
-  failedCount: number;
-  skippedCount: number;
-  logs: WhatsAppLogEntry[];
+  started: boolean;
+  job: WhatsAppBroadcastJob;
   snapshot: WhatsAppStatusResponse;
 }> {
-  const token = await getIdentityBearerToken();
+  let token: string | null = null;
+  if (params.spreadsheetId && !getCachedSheetsAccessToken()) {
+    token = await ensureSheetsAccessToken({ interactive: true }).catch(() => null);
+  }
+  if (!token) {
+    token = await getIdentityBearerToken();
+  }
   if (!token) {
     throw new Error('Sign in with Google to send bulk WhatsApp messages.');
   }
@@ -890,11 +1083,8 @@ export async function sendBulkWhatsApp(params: {
     throw new Error(data?.error || `Bulk WhatsApp failed (HTTP ${res.status})`);
   }
   return data as {
-    aborted: boolean;
-    sentCount: number;
-    failedCount: number;
-    skippedCount: number;
-    logs: WhatsAppLogEntry[];
+    started: boolean;
+    job: WhatsAppBroadcastJob;
     snapshot: WhatsAppStatusResponse;
   };
 }
@@ -907,4 +1097,386 @@ export async function stopBulkWhatsApp(): Promise<void> {
     headers: { Authorization: `Bearer ${token}` },
   }).catch(() => {});
 }
+
+export async function fetchWorkspaceSettings(): Promise<{
+  settings: WorkspaceSettings;
+  callingWindowStatus?: {
+    allowed: boolean;
+    enforced: boolean;
+    startIst: string;
+    endIst: string;
+    currentIstClock: string;
+    nextWindowStartIst: string;
+    reason?: string;
+  };
+} | null> {
+  const token = await getIdentityBearerToken();
+  if (!token) return null;
+  const res = await fetch('/api/workspace/settings', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) return null;
+  return (await res.json().catch(() => null)) as {
+    settings: WorkspaceSettings;
+    callingWindowStatus?: {
+      allowed: boolean;
+      enforced: boolean;
+      startIst: string;
+      endIst: string;
+      currentIstClock: string;
+      nextWindowStartIst: string;
+      reason?: string;
+    };
+  } | null;
+}
+
+export async function saveWorkspaceSettings(
+  payload: Partial<WorkspaceSettings>
+): Promise<{ settings: WorkspaceSettings }> {
+  const token = await getIdentityBearerToken();
+  if (!token) {
+    throw new Error('Sign in with Google to save workspace settings.');
+  }
+  const res = await fetch('/api/workspace/settings', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Unable to save workspace settings (HTTP ${res.status})`);
+  }
+  return data as { settings: WorkspaceSettings };
+}
+
+export async function previewWhatsAppFollowUp(params: {
+  config?: Partial<WhatsAppAutomationConfig>;
+  sampleName?: string;
+  sampleSummary?: string;
+  sampleBookingTime?: string;
+}): Promise<{
+  preview: string;
+  callingWindowStatus?: {
+    allowed: boolean;
+    nextWindowStartIst: string;
+    reason?: string;
+  };
+}> {
+  const token = await getIdentityBearerToken();
+  if (!token) {
+    throw new Error('Sign in with Google to preview WhatsApp follow-up.');
+  }
+  const res = await fetch('/api/whatsapp/preview-followup', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Unable to render preview (HTTP ${res.status})`);
+  }
+  return data as {
+    preview: string;
+    callingWindowStatus?: {
+      allowed: boolean;
+      nextWindowStartIst: string;
+      reason?: string;
+    };
+  };
+}
+
+export async function fetchEmailStatus(): Promise<EmailStatusResponse | null> {
+  const token = await getIdentityBearerToken();
+  if (!token) return null;
+  const res = await fetch('/api/email/status', {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) return null;
+  return (await res.json().catch(() => null)) as EmailStatusResponse | null;
+}
+
+export async function saveEmailConfig(
+  payload: Partial<EmailAutomationConfig>
+): Promise<EmailStatusResponse> {
+  const token = await getIdentityBearerToken();
+  if (!token) {
+    throw new Error('Sign in with Google to save SMTP email automation settings.');
+  }
+  const res = await fetch('/api/email/config', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Unable to save email settings (HTTP ${res.status})`);
+  }
+  return data as EmailStatusResponse;
+}
+
+export async function verifyEmailSmtp(): Promise<{
+  ok: boolean;
+  provider: EmailProviderType;
+  hostDisplay: string;
+  error: string | null;
+  snapshot: EmailStatusResponse;
+}> {
+  const token = await getIdentityBearerToken();
+  if (!token) {
+    throw new Error('Sign in with Google to verify SMTP connection.');
+  }
+  const res = await fetch('/api/email/verify', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && !data?.snapshot) {
+    throw new Error(data?.error || `SMTP verify failed (HTTP ${res.status})`);
+  }
+  return data as {
+    ok: boolean;
+    provider: EmailProviderType;
+    hostDisplay: string;
+    error: string | null;
+    snapshot: EmailStatusResponse;
+  };
+}
+
+export async function sendTestEmail(params: {
+  toEmail?: string;
+  recipientName?: string;
+}): Promise<{
+  ok: boolean;
+  entry?: EmailLogEntry;
+  error?: string | null;
+  snapshot: EmailStatusResponse;
+}> {
+  const token = await getIdentityBearerToken();
+  if (!token) {
+    throw new Error('Sign in with Google to send a test SMTP email.');
+  }
+  const res = await fetch('/api/email/test', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && !data?.snapshot) {
+    throw new Error(data?.error || `Test email failed (HTTP ${res.status})`);
+  }
+  return data as {
+    ok: boolean;
+    entry?: EmailLogEntry;
+    error?: string | null;
+    snapshot: EmailStatusResponse;
+  };
+}
+
+export async function draftEmailTemplate(params: {
+  goal: string;
+  language: ConversationLanguage;
+  triggerType: 'bulk' | 'completed' | 'missed' | 'booking' | 'followup';
+}): Promise<{ subject: string; message: string }> {
+  const token = await getIdentityBearerToken();
+  if (!token) {
+    throw new Error('Sign in with Google to generate an email draft.');
+  }
+  const res = await fetch('/api/email/draft', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Unable to draft email template (HTTP ${res.status})`);
+  }
+  return {
+    subject: String(data.subject || ''),
+    message: String(data.message || ''),
+  };
+}
+
+export async function syncEmailLogsSheet(spreadsheetId: string): Promise<
+  EmailSheetSyncInfo & {
+    inserted: number;
+    updated: number;
+    snapshot: EmailStatusResponse;
+  }
+> {
+  return authedBackendFetch<
+    EmailSheetSyncInfo & {
+      inserted: number;
+      updated: number;
+      snapshot: EmailStatusResponse;
+    }
+  >(
+    '/api/sheets/email-logs/sync',
+    { spreadsheetId },
+    { interactiveAuthFallback: true }
+  );
+}
+
+export async function sendSingleEmail(params: {
+  toEmail: string;
+  customerName: string;
+  phone?: string;
+  subject: string;
+  messageText: string;
+  trigger?: EmailTriggerSource;
+  manualDispatch?: boolean;
+  spreadsheetId?: string;
+  dndBlocked?: boolean;
+}): Promise<{
+  ok: boolean;
+  entry: EmailLogEntry;
+  error?: string | null;
+  snapshot: EmailStatusResponse;
+}> {
+  const token = await getIdentityBearerToken();
+  if (!token) {
+    throw new Error('Sign in with Google to send emails.');
+  }
+  const res = await fetch('/api/email/send', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && !data?.entry) {
+    throw new Error(data?.error || `Email send failed (HTTP ${res.status})`);
+  }
+  return data as {
+    ok: boolean;
+    entry: EmailLogEntry;
+    error?: string | null;
+    snapshot: EmailStatusResponse;
+  };
+}
+
+export async function sendBulkEmail(params: {
+  recipients: Array<{
+    name: string;
+    email: string;
+    phone?: string;
+    company?: string;
+    location?: string;
+    course?: string;
+    summary?: string;
+    dndBlocked?: boolean;
+    extraFields?: Record<string, string>;
+  }>;
+  audienceLabel?: string;
+  subjectTemplate: string;
+  bodyTemplate: string;
+  delayMs?: number;
+  spreadsheetId?: string;
+}): Promise<{
+  started: boolean;
+  job: EmailBroadcastJob;
+  snapshot: EmailStatusResponse;
+}> {
+  let token: string | null = null;
+  if (params.spreadsheetId && !getCachedSheetsAccessToken()) {
+    token = await ensureSheetsAccessToken({ interactive: true }).catch(() => null);
+  }
+  if (!token) {
+    token = await getIdentityBearerToken();
+  }
+  if (!token) {
+    throw new Error('Sign in with Google to send bulk emails.');
+  }
+  const res = await fetch('/api/email/bulk-send', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Bulk email failed (HTTP ${res.status})`);
+  }
+  return data as {
+    started: boolean;
+    job: EmailBroadcastJob;
+    snapshot: EmailStatusResponse;
+  };
+}
+
+export async function stopBulkEmail(): Promise<void> {
+  const token = await getIdentityBearerToken();
+  if (!token) return;
+  await fetch('/api/email/bulk-stop', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  }).catch(() => {});
+}
+
+export async function previewEmailFollowUp(params: {
+  config?: Partial<EmailAutomationConfig>;
+  sampleName?: string;
+  sampleEmail?: string;
+  sampleSummary?: string;
+  sampleBookingTime?: string;
+}): Promise<{
+  subject: string;
+  preview: string;
+  html: string;
+  callingWindowStatus?: {
+    allowed: boolean;
+    nextWindowStartIst: string;
+    reason?: string;
+  };
+}> {
+  const token = await getIdentityBearerToken();
+  if (!token) {
+    throw new Error('Sign in with Google to preview email follow-up.');
+  }
+  const res = await fetch('/api/email/preview-followup', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(params),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || `Unable to render email preview (HTTP ${res.status})`);
+  }
+  return data as {
+    subject: string;
+    preview: string;
+    html: string;
+    callingWindowStatus?: {
+      allowed: boolean;
+      nextWindowStartIst: string;
+      reason?: string;
+    };
+  };
+}
+
 

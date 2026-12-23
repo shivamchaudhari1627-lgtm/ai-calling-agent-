@@ -75,15 +75,19 @@ export function resolveAuthSessionFromFirebaseUser(
 export function buildGoogleProviderCustomParams(params: {
   currentUserEmail?: string | null;
   forceAccountSelection?: boolean;
+  forceConsent?: boolean;
 }): Record<string, string> {
   const cleanEmail = (params.currentUserEmail || '').trim();
+  const out: Record<string, string> = {};
   if (cleanEmail && !params.forceAccountSelection) {
-    return { login_hint: cleanEmail };
+    out.login_hint = cleanEmail;
   }
-  if (params.forceAccountSelection) {
-    return { prompt: 'select_account' };
+  if (params.forceConsent) {
+    out.prompt = 'consent';
+  } else if (params.forceAccountSelection) {
+    out.prompt = 'select_account';
   }
-  return {};
+  return out;
 }
 
 /**

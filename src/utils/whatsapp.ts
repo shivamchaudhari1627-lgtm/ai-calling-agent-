@@ -6,7 +6,23 @@ import type {
   SheetCustomer,
   WhatsAppAudienceTarget,
   WhatsAppAutomationConfig,
+  WhatsAppLogEntry,
 } from '../types/calling';
+
+export const WHATSAPP_LOGS_SHEET_TAB_NAME = 'WhatsApp Logs';
+
+export const WHATSAPP_LOGS_SHEET_HEADERS = [
+  'Log ID',
+  'Timestamp (IST)',
+  'Customer Name',
+  'Phone Number',
+  'Trigger',
+  'Gateway',
+  'Status',
+  'Message',
+  'WhatsApp Msg ID',
+  'Error / Notes',
+] as const;
 
 /**
  * Formats an Indian/international phone number into strict WhatsApp E.164 digits
@@ -78,6 +94,18 @@ export function getDefaultWhatsAppBookingTemplate(language: ConversationLanguage
   return 'Hi {name}, aapki booking confirm ho gayi hai! Booking ID: {bookingId} · Details: {equipment} · Time: {dateTime}. Reach out karne ke liye thank you!';
 }
 
+export function getDefaultWhatsAppInstantFollowUpTemplate(
+  language: ConversationLanguage = 'Hinglish'
+): string {
+  if (language === 'Hindi') {
+    return 'नमस्ते {name}, आज हमारी बात करने के लिए धन्यवाद! {summary}';
+  }
+  if (language === 'English') {
+    return 'Hi {name}, thank you for speaking with us today! {summary}';
+  }
+  return 'Namaste {name}, aaj call par baat karne ke liye thank you! {summary}';
+}
+
 export function buildDefaultWhatsAppConfig(
   language: ConversationLanguage = 'Hinglish'
 ): WhatsAppAutomationConfig {
@@ -88,7 +116,14 @@ export function buildDefaultWhatsAppConfig(
     sendOnInterested: true,
     sendOnInboundBooking: true,
     respectDndColumn: true,
-    delayBetweenMessagesMs: 1200,
+    respectCallingWindow: true,
+    includeAiSummary: true,
+    includeBookingConfirm: true,
+    locationLink: '',
+    paymentLink: '',
+    brochureLink: '',
+    instantFollowUpTemplate: getDefaultWhatsAppInstantFollowUpTemplate(language),
+    delayBetweenMessagesMs: 2500,
     useApprovedTemplate: false,
     templateName: '',
     templateLanguageCode: language === 'Hindi' ? 'hi' : 'en',
@@ -98,6 +133,19 @@ export function buildDefaultWhatsAppConfig(
     bookingConfirmTemplate: getDefaultWhatsAppBookingTemplate(language),
     updatedAt: new Date().toISOString(),
   };
+}
+
+/**
+ * Adds randomized anti-spam jitter (up to +1400ms) on top of configured inter-message delay
+ * so linked-device broadcasts pace naturally.
+ */
+export function computeJitteredWhatsAppDelayMs(
+  baseDelayMs: number,
+  randomFactor: number = Math.random()
+): number {
+  const safeBase = Math.max(800, Math.min(10_000, Math.round(Number(baseDelayMs) || 2500)));
+  const clampedRand = Math.max(0, Math.min(1, randomFactor));
+  return safeBase + Math.round(clampedRand * 1400);
 }
 
 export interface WhatsAppRenderContext {
@@ -110,12 +158,16 @@ export interface WhatsAppRenderContext {
   bookingId?: string;
   equipment?: string;
   dateTime?: string;
+  bookingTime?: string;
+  locationLink?: string;
+  paymentLink?: string;
+  brochureLink?: string;
   extraFields?: Record<string, string>;
 }
 
 /**
- * Resolves placeholders like {name}, [Student Name], {{Course}}, {summary}, {bookingId}
- * safely without exposing raw unhandled template tokens when optional fields are missing.
+ * Resolves placeholders like {name}, [Student Name], {{Course}}, {summary}, {bookingId},
+ * {bookingTime}, {location}, {paymentLink}, {brochureLink} cleanly.
  */
 export function renderWhatsAppMessage(template: string, ctx: WhatsAppRenderContext): string {
   const safeName = String(ctx.name ?? '').trim() || 'there';
@@ -135,11 +187,14 @@ export function renderWhatsAppMessage(template: string, ctx: WhatsAppRenderConte
     findExtra(['course', 'program', 'interest', 'stream', 'branch']) ||
     'your preferred program';
   const resolvedCompany = String(ctx.company ?? '').trim() || 'Parul University';
-  const resolvedLocation = String(ctx.location ?? '').trim() || '';
+  const resolvedLocationLink = String(ctx.locationLink ?? '').trim();
+  const resolvedLocation = String(ctx.location ?? '').trim() || resolvedLocationLink;
   const resolvedSummary = String(ctx.summary ?? '').trim();
   const resolvedBookingId = String(ctx.bookingId ?? '').trim() || 'CONFIRMED';
   const resolvedEquipment = String(ctx.equipment ?? '').trim() || 'Consultation';
-  const resolvedDateTime = String(ctx.dateTime ?? '').trim() || 'As scheduled';
+  const resolvedDateTime = String(ctx.bookingTime ?? ctx.dateTime ?? '').trim() || 'As scheduled';
+  const resolvedPaymentLink = String(ctx.paymentLink ?? '').trim();
+  const resolvedBrochureLink = String(ctx.brochureLink ?? '').trim();
 
   let out = String(template ?? '').trim();
   if (!out) {
@@ -155,6 +210,9 @@ export function renderWhatsAppMessage(template: string, ctx: WhatsAppRenderConte
     if (key === 'company' || key === 'university') return resolvedCompany;
     if (key === 'location' || key === 'city') return resolvedLocation;
     if (key === 'summary') return resolvedSummary;
+    if (key === 'bookingtime' || key === 'booking time') return resolvedDateTime;
+    if (key === 'paymentlink' || key === 'payment link') return resolvedPaymentLink;
+    if (key === 'brochurelink' || key === 'brochure link') return resolvedBrochureLink;
     for (const [colName, colVal] of extraEntries) {
       if (colName.trim().toLowerCase() === key && colVal.trim()) {
         return colVal.trim();
@@ -168,18 +226,87 @@ export function renderWhatsAppMessage(template: string, ctx: WhatsAppRenderConte
     [/\{phone\}|\{mobile\}/gi, String(ctx.phone ?? '').trim()],
     [/\{company\}|\{university\}/gi, resolvedCompany],
     [/\{location\}|\{city\}/gi, resolvedLocation],
+    [/\{locationLink\}|\{location_link\}/gi, resolvedLocationLink],
+    [/\{paymentLink\}|\{payment_link\}/gi, resolvedPaymentLink],
+    [/\{brochureLink\}|\{brochure_link\}/gi, resolvedBrochureLink],
     [/\{course\}|\{program\}/gi, resolvedCourse],
     [/\{summary\}/gi, resolvedSummary],
     [/\{bookingId\}|\{booking_id\}/gi, resolvedBookingId],
     [/\{equipment\}|\{item\}/gi, resolvedEquipment],
-    [/\{dateTime\}|\{preferred_date_time\}/gi, resolvedDateTime],
+    [/\{bookingTime\}|\{booking_time\}|\{dateTime\}|\{preferred_date_time\}/gi, resolvedDateTime],
   ];
 
   for (const [pattern, value] of replacements) {
     out = out.replace(pattern, value);
   }
 
-  return out.replace(/\s{2,}/g, ' ').trim();
+  return out.replace(/[ \t]{2,}/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * Renders an enriched post-call WhatsApp follow-up message combining the template
+ * (with {name}, {summary}, {bookingTime}, {location}, {paymentLink}, {brochureLink})
+ * and any enabled structured blocks (booking confirmation, location link, UPI/payment link, brochure link)
+ * not already embedded in the template text.
+ */
+export function renderInstantFollowUpMessage(params: {
+  template: string;
+  name: string;
+  summary?: string;
+  phone?: string;
+  company?: string;
+  extraFields?: Record<string, string>;
+  booking?: InboundBookingDetails | null;
+  includeBookingConfirm?: boolean;
+  locationLink?: string;
+  paymentLink?: string;
+  brochureLink?: string;
+}): string {
+  const rawTpl = String(params.template ?? '').trim();
+  const hasToken = (re: RegExp) => re.test(rawTpl);
+
+  const locationLink = String(params.locationLink ?? '').trim();
+  const paymentLink = String(params.paymentLink ?? '').trim();
+  const brochureLink = String(params.brochureLink ?? '').trim();
+  const bookingTime = params.booking?.preferredDateTime?.trim() || '';
+
+  const renderedBase = renderWhatsAppMessage(rawTpl, {
+    name: params.name,
+    phone: params.phone,
+    company: params.company,
+    summary: params.summary,
+    bookingId: params.booking?.bookingId,
+    equipment: params.booking?.equipmentItem,
+    dateTime: bookingTime,
+    bookingTime,
+    locationLink,
+    paymentLink,
+    brochureLink,
+    extraFields: params.extraFields,
+  });
+
+  const blocks: string[] = [renderedBase];
+
+  if (
+    params.booking &&
+    params.includeBookingConfirm !== false &&
+    !hasToken(/\{bookingId\}|\{booking_id\}|\{bookingTime\}|\{booking_time\}|\{dateTime\}/i)
+  ) {
+    blocks.push(
+      `Booking Confirmed (${params.booking.bookingId}): ${params.booking.equipmentItem} · ${params.booking.preferredDateTime}`
+    );
+  }
+  if (locationLink && !hasToken(/\{location\}|\{locationLink\}|\{location_link\}/i)) {
+    blocks.push(`Location: ${locationLink}`);
+  }
+  if (paymentLink && !hasToken(/\{paymentLink\}|\{payment_link\}/i)) {
+    blocks.push(`Payment / UPI: ${paymentLink}`);
+  }
+  if (brochureLink && !hasToken(/\{brochureLink\}|\{brochure_link\}/i)) {
+    blocks.push(`Brochure: ${brochureLink}`);
+  }
+
+  return blocks.filter(Boolean).join('\n').trim();
 }
 
 /**
@@ -244,7 +371,7 @@ export function buildSafeWaMeUrl(rawPhone: string, messageText: string): string 
 
 /**
  * Decides whether a finished call should trigger an automatic post-call WhatsApp message
- * and selects the right template context.
+ * and selects the right template context with optional customer-language AI summary and link blocks.
  */
 export function resolvePostCallWhatsAppTrigger(params: {
   config: WhatsAppAutomationConfig;
@@ -252,6 +379,7 @@ export function resolvePostCallWhatsAppTrigger(params: {
   interested: boolean;
   booking?: InboundBookingDetails | null;
   summary: string;
+  customerSummary?: string;
   customerName: string;
   phone: string;
   company?: string;
@@ -274,30 +402,52 @@ export function resolvePostCallWhatsAppTrigger(params: {
     return { shouldSend: false, trigger: null, messageText: '' };
   }
 
+  const effectiveSummary =
+    params.config.includeAiSummary !== false
+      ? String(params.customerSummary || params.summary || '').trim()
+      : '';
+  const includeBookingConfirm = params.config.includeBookingConfirm !== false;
+  const locationLink = String(params.config.locationLink ?? '').trim();
+  const paymentLink = String(params.config.paymentLink ?? '').trim();
+  const brochureLink = String(params.config.brochureLink ?? '').trim();
+
   if (params.booking && params.config.sendOnInboundBooking) {
     return {
       shouldSend: true,
       trigger: 'inbound-booking',
-      messageText: renderWhatsAppMessage(params.config.bookingConfirmTemplate, {
+      messageText: renderInstantFollowUpMessage({
+        template: params.config.bookingConfirmTemplate,
         name: params.booking.customerName || params.customerName,
         phone: params.phone,
-        bookingId: params.booking.bookingId,
-        equipment: params.booking.equipmentItem,
-        dateTime: params.booking.preferredDateTime,
+        summary: effectiveSummary,
+        booking: params.booking,
+        includeBookingConfirm,
+        locationLink,
+        paymentLink,
+        brochureLink,
       }),
     };
   }
+
+  const completedTpl =
+    (params.config.instantFollowUpTemplate || '').trim() || params.config.completedCallTemplate;
 
   if (params.interested && params.config.sendOnInterested) {
     return {
       shouldSend: true,
       trigger: 'post-call-interested',
-      messageText: renderWhatsAppMessage(params.config.completedCallTemplate, {
+      messageText: renderInstantFollowUpMessage({
+        template: completedTpl,
         name: params.customerName,
         phone: params.phone,
         company: params.company,
-        summary: params.summary,
+        summary: effectiveSummary,
         extraFields: params.extraFields,
+        booking: params.booking,
+        includeBookingConfirm,
+        locationLink,
+        paymentLink,
+        brochureLink,
       }),
     };
   }
@@ -306,12 +456,18 @@ export function resolvePostCallWhatsAppTrigger(params: {
     return {
       shouldSend: true,
       trigger: 'post-call-completed',
-      messageText: renderWhatsAppMessage(params.config.completedCallTemplate, {
+      messageText: renderInstantFollowUpMessage({
+        template: completedTpl,
         name: params.customerName,
         phone: params.phone,
         company: params.company,
-        summary: params.summary,
+        summary: effectiveSummary,
         extraFields: params.extraFields,
+        booking: params.booking,
+        includeBookingConfirm,
+        locationLink,
+        paymentLink,
+        brochureLink,
       }),
     };
   }
@@ -327,6 +483,9 @@ export function resolvePostCallWhatsAppTrigger(params: {
         name: params.customerName,
         phone: params.phone,
         company: params.company,
+        locationLink,
+        paymentLink,
+        brochureLink,
         extraFields: params.extraFields,
       }),
     };
@@ -407,3 +566,50 @@ export function sanitizePostCallHistoryForLog(entry: CallHistoryEntry): WhatsApp
     summary: entry.summary,
   };
 }
+
+export function buildWhatsAppLogMatchKey(entry: Pick<WhatsAppLogEntry, 'id' | 'phone' | 'timestamp'>): string {
+  const cleanId = String(entry.id ?? '').trim();
+  if (cleanId) return cleanId.toLowerCase();
+  const digits = normalizeWhatsAppDigits(entry.phone);
+  return `${digits}::${String(entry.timestamp ?? '').trim()}`;
+}
+
+export interface ParsedWhatsAppSheetRow {
+  sheetRowNumber: number;
+  logId: string;
+  timestamp: string;
+  customerName: string;
+  phone: string;
+  status: string;
+}
+
+export function parseWhatsAppLogsSheetValues(rows: string[][]): ParsedWhatsAppSheetRow[] {
+  if (!Array.isArray(rows) || rows.length <= 1) return [];
+  const header = rows[0].map((cell) => String(cell ?? '').trim().toLowerCase());
+  const idIdx = Math.max(0, header.findIndex((h) => h.includes('log id') || h === 'id'));
+  const tsIdx = header.findIndex((h) => h.includes('time'));
+  const nameIdx = header.findIndex((h) => h.includes('name'));
+  const phoneIdx = header.findIndex((h) => h.includes('phone') || h.includes('mobile'));
+  const statusIdx = header.findIndex((h) => h.includes('status'));
+
+  const out: ParsedWhatsAppSheetRow[] = [];
+  for (let i = 1; i < rows.length; i += 1) {
+    const r = rows[i] ?? [];
+    const logId = String(r[idIdx] ?? '').trim();
+    const phone = phoneIdx >= 0 ? String(r[phoneIdx] ?? '').trim() : '';
+    const timestamp = tsIdx >= 0 ? String(r[tsIdx] ?? '').trim() : '';
+    const customerName = nameIdx >= 0 ? String(r[nameIdx] ?? '').trim() : '';
+    const status = statusIdx >= 0 ? String(r[statusIdx] ?? '').trim() : '';
+    if (!logId && !phone) continue;
+    out.push({
+      sheetRowNumber: i + 1,
+      logId,
+      timestamp,
+      customerName,
+      phone,
+      status,
+    });
+  }
+  return out;
+}
+

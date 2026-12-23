@@ -188,6 +188,18 @@ test('isExotelVoicebotPath, resolveDynamicVoicebotWsUrl, and extractExotelStartM
     'wss://voice.example.com/exotel/media-stream'
   );
 
+  // Appends ?secret= automatically when wsSecret is provided and redacts it for safe logging
+  const { redactWsSecret } = await import('./exotelAudio.ts');
+  const securedWs = resolveDynamicVoicebotWsUrl({
+    requestHost: 'vaanidial.onrender.com',
+    wsSecret: 'super-secret-token',
+  });
+  assert.equal(securedWs, 'wss://vaanidial.onrender.com/exotel/media-stream?secret=super-secret-token');
+  assert.equal(
+    redactWsSecret(securedWs),
+    'wss://vaanidial.onrender.com/exotel/media-stream?secret=REDACTED'
+  );
+
   // Handles both snake_case and camelCase Exotel start payloads + query sample-rate
   const meta = extractExotelStartMetadata(
     {

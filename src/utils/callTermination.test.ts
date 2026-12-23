@@ -10,6 +10,7 @@ import {
   isAgentDecisiveFarewell,
   isAgentPoliteClosing,
   isAgentStillAsking,
+  isCustomerDndStopRequest,
   isCustomerExplicitHangupRequest,
   isCustomerFarewellOrCompletion,
   MAX_INACTIVITY_TIMEOUT_MS,
@@ -216,3 +217,20 @@ test('language-specific termination and inactivity instructions preserve Hindi, 
   assert.match(buildInactivityClosingInstruction('English'), /goodbye/i);
   assert.match(buildInactivityClosingInstruction('Hinglish'), /thank you/i);
 });
+
+test('isCustomerDndStopRequest detects opt-out and DND requests across English, Hinglish, and Hindi', () => {
+  for (const phrase of [
+    'Please stop calling me',
+    'Do not call again',
+    'Remove my number from your list',
+    'Put me on DND',
+    'Dobara call mat karna',
+    'Mera number hata do',
+    'कॉल मत करो',
+    'नंबर हटाओ',
+  ]) {
+    assert.equal(isCustomerDndStopRequest(phrase), true, `Expected DND match for: ${phrase}`);
+  }
+  assert.equal(isCustomerDndStopRequest('Can you share the B.Tech fees?'), false);
+});
+

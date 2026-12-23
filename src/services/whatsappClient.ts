@@ -17,6 +17,11 @@ import {
   normalizeWhatsAppDigits,
   validateSafeExternalWebhookUrl,
 } from '../utils/whatsapp.ts';
+import {
+  getWhatsAppWebSnapshot,
+  isWhatsAppWebConnected,
+  sendViaWhatsAppWeb,
+} from './whatsappWebSession.ts';
 import type { WhatsAppProviderType } from '../types/calling.ts';
 
 const WHATSAPP_REQUEST_TIMEOUT_MS = 12_000;
@@ -38,6 +43,7 @@ export interface SendWhatsAppMessageParams {
 
 export interface SendWhatsAppResult {
   ok: boolean;
+  notOnWhatsApp?: boolean;
   provider: WhatsAppProviderType;
   providerMessageId: string | null;
   error: string | null;
@@ -50,6 +56,16 @@ function maskPhoneOrId(raw: string): string {
 }
 
 export function getWhatsAppGatewayStatus(): WhatsAppGatewayStatus {
+  if (isWhatsAppWebConnected()) {
+    const web = getWhatsAppWebSnapshot();
+    const label = [web.connectedName, web.connectedPhone].filter(Boolean).join(' · ');
+    return {
+      configured: true,
+      provider: 'whatsapp-web-qr',
+      senderDisplay: label || 'Linked WhatsApp Device',
+    };
+  }
+
   const metaToken = cleanEnvValue(process.env.WHATSAPP_ACCESS_TOKEN);
   const metaPhoneId = cleanEnvValue(process.env.WHATSAPP_PHONE_NUMBER_ID);
   if (metaToken && metaPhoneId) {
@@ -92,7 +108,7 @@ export function getWhatsAppGatewayStatus(): WhatsAppGatewayStatus {
   return {
     configured: false,
     provider: 'none',
-    senderDisplay: 'Browser wa.me Queue (no API key set)',
+    senderDisplay: 'Scan QR Code to Link WhatsApp',
   };
 }
 
@@ -144,7 +160,22 @@ export async function sendWhatsAppMessage(
       provider: 'none',
       providerMessageId: null,
       error:
-        'No server WhatsApp API credentials configured (set WHATSAPP_ACCESS_TOKEN + WHATSAPP_PHONE_NUMBER_ID, Twilio WhatsApp, or WHATSAPP_WEBHOOK_URL).',
+        'WhatsApp is not linked yet. Click "Link WhatsApp (QR)" and scan with your phone first.',
+    };
+  }
+
+  // 0. Linked In-App WhatsApp Web QR Session
+  if (gateway.provider === 'whatsapp-web-qr') {
+    const webRes = await sendViaWhatsAppWeb({
+      toPhone: waDigits,
+      text: safeText,
+    });
+    return {
+      ok: webRes.ok,
+      notOnWhatsApp: webRes.notOnWhatsApp,
+      provider: 'whatsapp-web-qr',
+      providerMessageId: webRes.providerMessageId,
+      error: webRes.error,
     };
   }
 

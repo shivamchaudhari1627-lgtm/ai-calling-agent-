@@ -1,0 +1,215 @@
+{
+  "entities": {
+    "CallRecord": {
+      "title": "Call Record",
+      "description": "Server-side call state, transcript, lead scoring, analysis, and webhook token persisted across restarts.",
+      "type": "object",
+      "properties": {
+        "callSid": { "type": "string" },
+        "callDirection": { "type": "string", "enum": ["outbound", "inbound"] },
+        "ownerSub": { "type": "string" },
+        "webhookToken": { "type": "string" },
+        "spreadsheetId": { "type": "string" },
+        "sheetTab": { "type": "string" },
+        "rowNumber": { "type": "integer" },
+        "customerName": { "type": "string" },
+        "phone": { "type": "string" },
+        "status": { "type": "string" },
+        "startedAt": { "type": "string" },
+        "endedAt": { "type": "string" },
+        "durationSeconds": { "type": "integer" },
+        "summary": { "type": "string" },
+        "dndRequested": { "type": "boolean" },
+        "whatsappFollowUpSummary": { "type": "string" },
+        "terminal": { "type": "boolean" },
+        "streamConnected": { "type": "boolean" },
+        "startedAtMs": { "type": "integer" }
+      },
+      "required": ["callSid", "callDirection", "ownerSub", "webhookToken", "status", "terminal", "startedAtMs"]
+    },
+    "InboundBooking": {
+      "title": "Inbound Booking",
+      "description": "Customer reservation or purchase order captured during an inbound AI voice call.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "callSid": { "type": "string" },
+        "ownerSub": { "type": "string" },
+        "timestamp": { "type": "string" },
+        "customerName": { "type": "string" },
+        "phone": { "type": "string" },
+        "equipmentItem": { "type": "string" },
+        "detailsQuantity": { "type": "string" },
+        "preferredDateTime": { "type": "string" },
+        "bookingStatus": { "type": "string" },
+        "summary": { "type": "string" },
+        "sheetSynced": { "type": "boolean" },
+        "syncedSpreadsheetIds": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["id", "callSid", "customerName", "phone", "equipmentItem", "bookingStatus"]
+    },
+    "WorkspaceSettings": {
+      "title": "Workspace Calling Window & ROI Settings",
+      "description": "Per-workspace IST calling hours and Exotel/Gemini/Human cost rates for ROI calculation.",
+      "type": "object",
+      "properties": {
+        "callingWindowStartIst": { "type": "string", "maxLength": 10 },
+        "callingWindowEndIst": { "type": "string", "maxLength": 10 },
+        "enforceCallingWindow": { "type": "boolean" },
+        "exotelRatePerMinInr": { "type": "number" },
+        "geminiCostPerMinInr": { "type": "number" },
+        "humanHourlyCostInr": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["callingWindowStartIst", "callingWindowEndIst", "enforceCallingWindow"]
+    },
+    "WhatsAppLogDoc": {
+      "title": "Workspace WhatsApp Delivery Log",
+      "description": "Individual WhatsApp message delivery, queued, or skipped event scoped to a workspace.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 120 },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "customerName": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "trigger": { "type": "string", "maxLength": 64 },
+        "provider": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "maxLength": 40 },
+        "messageText": { "type": "string", "maxLength": 2000 },
+        "callSid": { "type": "string", "maxLength": 120 }
+      },
+      "required": ["id", "timestamp", "phone", "trigger", "provider", "status"]
+    },
+    "WhatsAppQueueItem": {
+      "title": "Scheduled Post-Call WhatsApp Queue Item",
+      "description": "Post-call WhatsApp follow-up queued when a call finishes outside the permitted IST calling window.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 120 },
+        "workspaceId": { "type": "string", "maxLength": 128 },
+        "callSid": { "type": "string", "maxLength": 120 },
+        "customerName": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "trigger": { "type": "string", "maxLength": 64 },
+        "messageText": { "type": "string", "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["queued", "sent", "failed", "skipped"] },
+        "scheduledForMs": { "type": "integer" },
+        "scheduledForIst": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "workspaceId", "phone", "messageText", "status", "scheduledForMs"]
+    },
+    "EmailLogDoc": {
+      "title": "Workspace Email Delivery Log",
+      "description": "Individual SMTP follow-up or bulk email delivery, queued, or skipped event scoped to a workspace.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 120 },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "customerName": { "type": "string", "maxLength": 160 },
+        "email": { "type": "string", "maxLength": 254 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "trigger": { "type": "string", "maxLength": 64 },
+        "provider": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "maxLength": 40 },
+        "subject": { "type": "string", "maxLength": 200 },
+        "messageText": { "type": "string", "maxLength": 4000 },
+        "callSid": { "type": "string", "maxLength": 120 }
+      },
+      "required": ["id", "timestamp", "email", "trigger", "provider", "status", "subject"]
+    },
+    "EmailQueueItem": {
+      "title": "Scheduled Post-Call Email Queue Item",
+      "description": "Post-call follow-up email queued when a call finishes outside the permitted IST calling window.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 120 },
+        "workspaceId": { "type": "string", "maxLength": 128 },
+        "callSid": { "type": "string", "maxLength": 120 },
+        "customerName": { "type": "string", "maxLength": 160 },
+        "email": { "type": "string", "maxLength": 254 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "trigger": { "type": "string", "maxLength": 64 },
+        "subject": { "type": "string", "maxLength": 200 },
+        "messageText": { "type": "string", "maxLength": 4000 },
+        "status": { "type": "string", "enum": ["queued", "sent", "failed", "skipped"] },
+        "scheduledForMs": { "type": "integer" },
+        "scheduledForIst": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "workspaceId", "email", "subject", "messageText", "status", "scheduledForMs"]
+    },
+    "WhatsAppStoreDoc": {
+      "title": "WhatsApp & Runtime Store Document",
+      "description": "Persisted WhatsApp automation config, logs, sheet sync metadata, inbound agent config, and daily quota counters.",
+      "type": "object",
+      "properties": {
+        "updatedAt": { "type": "string" }
+      }
+    },
+    "DemoRequest": {
+      "title": "Demo Request",
+      "description": "Public landing page demo inquiry submitted by prospective business teams.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 80, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "business": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "phone": { "type": "string", "minLength": 7, "maxLength": 24 },
+        "email": { "type": "string", "minLength": 5, "maxLength": 160 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "name", "business", "phone", "email", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/workspaces/{workspaceId}/settings/{docId}": {
+      "schema": { "$ref": "#/entities/WorkspaceSettings" },
+      "description": "Workspace-scoped calling window, ROI cost settings, and WhatsApp follow-up config"
+    },
+    "/workspaces/{workspaceId}/calls/{callSid}": {
+      "schema": { "$ref": "#/entities/CallRecord" },
+      "description": "Workspace-scoped call records including lead scoring and follow-up metadata"
+    },
+    "/workspaces/{workspaceId}/bookings/{bookingId}": {
+      "schema": { "$ref": "#/entities/InboundBooking" },
+      "description": "Workspace-scoped inbound bookings"
+    },
+    "/workspaces/{workspaceId}/whatsappLogs/{logId}": {
+      "schema": { "$ref": "#/entities/WhatsAppLogDoc" },
+      "description": "Workspace-scoped WhatsApp follow-up and campaign delivery logs"
+    },
+    "/workspaces/{workspaceId}/whatsappQueue/{queueId}": {
+      "schema": { "$ref": "#/entities/WhatsAppQueueItem" },
+      "description": "Outside-calling-window WhatsApp follow-up messages queued for next window opening"
+    },
+    "/workspaces/{workspaceId}/emailLogs/{logId}": {
+      "schema": { "$ref": "#/entities/EmailLogDoc" },
+      "description": "Workspace-scoped SMTP email follow-up and campaign delivery logs"
+    },
+    "/workspaces/{workspaceId}/emailQueue/{queueId}": {
+      "schema": { "$ref": "#/entities/EmailQueueItem" },
+      "description": "Outside-calling-window follow-up emails queued for next window opening"
+    },
+    "/workspaces/{workspaceId}/dailyQuota/{dateKey}": {
+      "schema": { "$ref": "#/entities/WhatsAppStoreDoc" },
+      "description": "Per-workspace daily call quota counters"
+    },
+    "/calls/{callSid}": {
+      "schema": { "$ref": "#/entities/CallRecord" },
+      "description": "Active and recent call records synced from server.ts"
+    },
+    "/inboundBookings/{bookingId}": {
+      "schema": { "$ref": "#/entities/InboundBooking" },
+      "description": "Inbound customer bookings captured by the AI receptionist"
+    },
+    "/whatsappStore/{docId}": {
+      "schema": { "$ref": "#/entities/WhatsAppStoreDoc" },
+      "description": "WhatsApp automation config, delivery logs, sheet metadata, inbound agent config, and daily call quota"
+    },
+    "/demoRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/DemoRequest" },
+      "description": "Demo requests submitted from the public VaaniDial landing page"
+    }
+  }
+}

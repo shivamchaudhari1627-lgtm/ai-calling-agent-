@@ -110,9 +110,16 @@ test('validateCustomerCallEligibility enforces sheet match, DND compliance, and 
   assert.match(dndResult.reason || '', /DND/i);
 });
 
-test('normalizeIndianPhone and detectSheetColumns handle minimal sheets cleanly', () => {
+test('normalizeIndianPhone and detectSheetColumns handle minimal sheets cleanly', async () => {
+  const { normalizeStrictIndianPhone } = await import('./sheetSchema');
   assert.equal(normalizeIndianPhone('09876543210').normalized, '+919876543210');
   assert.equal(normalizeIndianPhone('123').valid, false);
+
+  assert.equal(normalizeStrictIndianPhone('9820411209').normalized, '+919820411209');
+  assert.equal(normalizeStrictIndianPhone('09820411209').normalized, '+919820411209');
+  assert.equal(normalizeStrictIndianPhone('+91 98204-11209').normalized, '+919820411209');
+  assert.equal(normalizeStrictIndianPhone('+14155551234').valid, false);
+  assert.equal(normalizeStrictIndianPhone('5123456789').valid, false);
 
   const cols = detectSheetColumns(['Full Name', 'Mobile', 'City', 'Status']);
   assert.equal(cols.nameIndex, 0);

@@ -1,0 +1,63 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // All VaaniDial state is managed strictly by the Express backend using Firebase Admin SDK.
+    // Direct client SDK reads and writes are denied by default across both workspace-scoped
+    // and top-level server collections.
+    match /workspaces/{workspaceId} {
+      allow read, write: if false;
+
+      match /settings/{docId} {
+        allow read, write: if false;
+      }
+
+      match /calls/{callSid} {
+        allow read, write: if false;
+      }
+
+      match /bookings/{bookingId} {
+        allow read, write: if false;
+      }
+
+      match /whatsappLogs/{logId} {
+        allow read, write: if false;
+      }
+
+      match /whatsappQueue/{queueId} {
+        allow read, write: if false;
+      }
+
+      match /emailLogs/{logId} {
+        allow read, write: if false;
+      }
+
+      match /emailQueue/{queueId} {
+        allow read, write: if false;
+      }
+
+      match /dailyQuota/{dateKey} {
+        allow read, write: if false;
+      }
+    }
+
+    match /calls/{callSid} {
+      allow read, write: if false;
+    }
+
+    match /inboundBookings/{bookingId} {
+      allow read, write: if false;
+    }
+
+    match /whatsappStore/{docId} {
+      allow read, write: if false;
+    }
+
+    match /demoRequests/{requestId} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import {
   BOOKINGS_SHEET_HEADERS,
   buildBookingMatchKey,
+  formatCallableIndianNumber,
   getDefaultInboundGreetingForLanguage,
   getDefaultInboundPromptForLanguage,
   mergeServerAndSheetBookings,
+  normalizeInboundRequestType,
   parseBookingsSheetValues,
   sanitizeInboundBookingPayload,
 } from './inboundBookings.ts';
@@ -18,28 +20,68 @@ describe('inboundBookings', () => {
     assert.ok(getDefaultInboundPromptForLanguage('Hinglish').includes('save_inbound_booking'));
     assert.ok(getDefaultInboundPromptForLanguage('English').includes('save_inbound_booking'));
     assert.ok(getDefaultInboundPromptForLanguage('Hindi').includes('save_inbound_booking'));
+
+    const resGreeting = getDefaultInboundGreetingForLanguage('English', {
+      businessName: 'Vaani Bistro',
+      useCase: 'reservation',
+    });
+    assert.ok(resGreeting.includes('Vaani Bistro'));
+    assert.ok(resGreeting.toLowerCase().includes('table'));
+
+    const orderPrompt = getDefaultInboundPromptForLanguage('English', {
+      businessName: 'Vaani Mart',
+      useCase: 'order',
+    });
+    assert.ok(orderPrompt.includes('Vaani Mart'));
+    assert.ok(orderPrompt.includes('request_type="Order"'));
   });
 
-  it('sanitizes snake_case and camelCase save_inbound_booking tool payloads', () => {
+  it('sanitizes snake_case and camelCase save_inbound_booking tool payloads including requestType', () => {
     const booking = sanitizeInboundBookingPayload({
+      request_type: 'Reservation',
       customer_name: 'Vikram Patel',
       phone: '+919876543210',
-      equipment_item: 'Commercial Treadmill',
-      details_quantity: '2 units, heavy-duty AC motor',
-      preferred_date_time: 'Tomorrow 11:00 AM',
+      equipment_item: 'Window Table for 4',
+      details_quantity: '4 guests, vegetarian menu',
+      preferred_date_time: 'Tomorrow 8:00 PM',
       booking_status: 'booked',
-      notes: 'Deliver to Andheri gym',
+      notes: 'Anniversary dinner',
     });
 
     assert.ok(booking);
+    assert.equal(booking.requestType, 'Reservation');
     assert.equal(booking.customerName, 'Vikram Patel');
-    assert.equal(booking.equipmentItem, 'Commercial Treadmill');
-    assert.equal(booking.detailsQuantity, '2 units, heavy-duty AC motor');
-    assert.equal(booking.preferredDateTime, 'Tomorrow 11:00 AM');
+    assert.equal(booking.equipmentItem, 'Window Table for 4');
+    assert.equal(booking.detailsQuantity, '4 guests, vegetarian menu');
+    assert.equal(booking.preferredDateTime, 'Tomorrow 8:00 PM');
     assert.equal(booking.bookingStatus, 'Confirmed');
-    assert.equal(booking.notes, 'Deliver to Andheri gym');
+    assert.equal(booking.notes, 'Anniversary dinner');
+
+    const orderBooking = sanitizeInboundBookingPayload({
+      requestType: 'Order',
+      customerName: 'Neha Verma',
+      phone: '+919811122233',
+      equipmentItem: 'Arabica Coffee Beans 1kg',
+      detailsQuantity: '2 packs, COD to Indiranagar',
+      preferredDateTime: 'Saturday 11 AM',
+      bookingStatus: 'Confirmed',
+    });
+    assert.ok(orderBooking);
+    assert.equal(orderBooking.requestType, 'Order');
+    assert.equal(normalizeInboundRequestType('', 'Order 2 boxes for delivery'), 'Order');
+    assert.equal(normalizeInboundRequestType('', 'Book a table for 6 guests'), 'Reservation');
 
     assert.equal(sanitizeInboundBookingPayload({}), null);
+  });
+
+  it('formats callable Indian ExoPhone numbers cleanly', () => {
+    const std = formatCallableIndianNumber('09513886363');
+    assert.equal(std.display, '095138 86363');
+    assert.equal(std.telHref, 'tel:+919513886363');
+
+    const intl = formatCallableIndianNumber('+919876543210');
+    assert.equal(intl.display, '+91 98765 43210');
+    assert.equal(intl.telHref, 'tel:+919876543210');
   });
 
   it('parses Bookings Google Sheet rows accurately with standard and compact headers', () => {
@@ -53,7 +95,7 @@ describe('inboundBookings', () => {
         '1 unit · 20-ton model',
         '18 Dec 2026, 10:00 AM',
         'Confirmed',
-        'Caller booked 1 excavator for Pune site.',
+        'Caller ordered 1 excavator for Pune site delivery.',
       ],
     ];
 
@@ -65,16 +107,18 @@ describe('inboundBookings', () => {
     assert.equal(parsed[0].detailsQuantity, '1 unit · 20-ton model');
     assert.equal(parsed[0].preferredDateTime, '18 Dec 2026, 10:00 AM');
     assert.equal(parsed[0].bookingStatus, 'Confirmed');
+    assert.equal(parsed[0].requestType, 'Order');
     assert.equal(parsed[0].sheetSynced, true);
 
     const compact = parseBookingsSheetValues([
       ['Name', 'Phone', 'Equipment', 'Preferred Date'],
-      ['Rohan', '9876543210', '5kW Solar Inverter', 'Friday 4 PM'],
+      ['Rohan', '9876543210', 'Table Reservation for 4 guests', 'Friday 8 PM'],
     ]);
     assert.equal(compact.length, 1);
     assert.equal(compact[0].customerName, 'Rohan');
-    assert.equal(compact[0].equipmentItem, '5kW Solar Inverter');
-    assert.equal(compact[0].preferredDateTime, 'Friday 4 PM');
+    assert.equal(compact[0].equipmentItem, 'Table Reservation for 4 guests');
+    assert.equal(compact[0].preferredDateTime, 'Friday 8 PM');
+    assert.equal(compact[0].requestType, 'Reservation');
   });
 
   it('deduplicates and merges server-persisted and Google Sheet bookings cleanly', () => {

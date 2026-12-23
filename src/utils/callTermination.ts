@@ -79,8 +79,17 @@ export function mergeTranscriptionChunk(existing: string, incoming: string): str
   return `${existing}${incoming}`.replace(/[ \t]{2,}/g, ' ');
 }
 
+// Direct customer requests to stop calling / opt out / mark Do Not Disturb (DND)
+const CUSTOMER_DND_STOP_PATTERNS: RegExp[] = [
+  /\b(stop\s+calling(?:\s+me)?|don'?t\s+call(?:\s+me)?(?:\s+again)?|do\s+not\s+call(?:\s+me)?(?:\s+again)?|never\s+call(?:\s+me)?\s+again)\b/i,
+  /\b(remove\s+(?:my\s+)?(?:number|contact)|delete\s+(?:my\s+)?number|take\s+me\s+off\s+(?:your\s+|the\s+)?list|put\s+me\s+on\s+dnd|add\s+me\s+to\s+dnd|opt\s*out|unsubscribe)\b/i,
+  /\b((?:dobara|phir\s+se|wapas|aage\s+se)\s+call\s+mat\s+(?:karna|karo|kijiye)|call\s+mat\s+(?:karna|karo|kijiye)|phone\s+mat\s+(?:karna|karo|kijiye)|number\s+(?:hatao|hata\s+do|delete\s+kar\s+do|remove\s+kar\s+do))\b/i,
+  /(कॉल\s*मत\s*(?:करना|करो|कीजिए)|फोन\s*मत\s*(?:करना|करो|कीजिए)|दोबारा\s*कॉल\s*मत|नंबर\s*(?:हटाओ|हटा\s*दो|डिलीट)|डीएनडी|लिस्ट\s*से\s*हटा)/u,
+];
+
 // Direct customer commands telling the agent to hang up / cut / disconnect the call immediately
 const CUSTOMER_EXPLICIT_HANGUP_PATTERNS: RegExp[] = [
+  ...CUSTOMER_DND_STOP_PATTERNS,
   /\b(hang\s*up(?:\s+(?:the\s+)?(?:call|phone))?|please\s+hang\s*up|you\s+can\s+hang\s*up)\b/i,
   /\b(end\s+(?:the\s+)?call|end\s+it|disconnect(?:\s+(?:the\s+)?(?:call|phone|now))?|drop\s+(?:the\s+)?call|terminate\s+(?:the\s+)?call|close\s+(?:the\s+)?call)\b/i,
   /\b(cut\s+(?:the\s+)?(?:call|phone)|put\s+(?:the\s+)?phone\s+down)\b/i,
@@ -138,6 +147,12 @@ export function isAgentStillAsking(text: string): boolean {
   return AGENT_STILL_ASKING_PATTERNS.some((re) => re.test(clean));
 }
 
+export function isCustomerDndStopRequest(text: string): boolean {
+  const clean = (text || '').trim();
+  if (!clean) return false;
+  return CUSTOMER_DND_STOP_PATTERNS.some((re) => re.test(clean));
+}
+
 export function isCustomerExplicitHangupRequest(text: string): boolean {
   const clean = (text || '').trim();
   if (!clean) return false;
@@ -171,16 +186,23 @@ export function isAgentDecisiveFarewell(text: string): boolean {
 /**
  * Fallback multilingual transcript detector: confirms when the conversation has
  * genuinely progressed (at least 1 customer turn) AND the AI just finished delivering
- * a polite closing response, OR when the customer explicitly instructed the agent to hang up.
+ * a polite closing response, OR when the customer explicitly instructed the agent to hang up or mark DND.
  */
 export function detectConversationEndFromTranscript(params: {
   latestCustomerText: string;
   latestAgentText: string;
   totalCustomerTurns: number;
   customerExplicitHangupRequested?: boolean;
+  customerDndRequested?: boolean;
   agentAudioSent?: boolean;
 }): { shouldEnd: boolean; reason: string | null } {
   const agentText = (params.latestAgentText || '').trim();
+  const dndRequested =
+    Boolean(params.customerDndRequested) || isCustomerDndStopRequest(params.latestCustomerText);
+  if (dndRequested && (params.agentAudioSent || agentText.length > 0)) {
+    return { shouldEnd: true, reason: 'customer_dnd_request' };
+  }
+
   const explicitHangup =
     Boolean(params.customerExplicitHangupRequested) ||
     isCustomerExplicitHangupRequest(params.latestCustomerText);
@@ -221,7 +243,7 @@ export function detectConversationEndFromTranscript(params: {
 
 /**
  * Builds the additional system instruction block teaching the Live voice model
- * to finish naturally and invoke `end_call` only after genuine completion.
+ * to finish naturally, mark DND immediately when requested, and invoke `end_call`.
  */
 export function buildCallTerminationInstruction(language: ConversationLanguage): string {
   const sampleClosing =
@@ -232,9 +254,10 @@ export function buildCallTerminationInstruction(language: ConversationLanguage):
         : '"Aapke time ke liye thank you, have a great day. Bye!"';
 
   return (
-    `Call disconnection rules (strict): ` +
+    `Call disconnection & DND compliance rules (strict): ` +
     `1) Never end the call during your opening greeting or while the customer still has questions. ` +
-    `2) The moment the customer tells you to hang up, cut the call, disconnect, or end the call (e.g., "hang up", "end the call", "call kaat do", "phone rakh do", "band karo", "bye"), ` +
+    `2) If the customer asks you to stop calling, remove their number, or put them on Do Not Disturb (DND), apologize politely in ONE short sentence, confirm you will mark them DND and not call again, and immediately invoke \`end_call\` with \`reason: "customer_dnd_request"\` and \`mark_dnd: true\`. ` +
+    `3) The moment the customer tells you to hang up, cut the call, disconnect, or end the call (e.g., "hang up", "end the call", "call kaat do", "phone rakh do", "band karo", "bye"), ` +
     `OR confirms the conversation is complete, OR says they are busy/not interested: ` +
     `immediately speak ONE short polite closing sentence in ${language} (for example: ${sampleClosing}) with NO follow-up questions, ` +
     `and immediately invoke the \`end_call\` tool so the phone line disconnects automatically right after your closing audio finishes playing.`

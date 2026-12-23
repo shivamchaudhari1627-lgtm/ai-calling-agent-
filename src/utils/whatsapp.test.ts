@@ -3,12 +3,17 @@ import test from 'node:test';
 import {
   buildDefaultWhatsAppConfig,
   buildSafeWaMeUrl,
+  buildWhatsAppLogMatchKey,
+  computeJitteredWhatsAppDelayMs,
   formatWhatsAppE164,
   normalizeWhatsAppDigits,
+  parseWhatsAppLogsSheetValues,
+  renderInstantFollowUpMessage,
   renderWhatsAppMessage,
   resolvePostCallWhatsAppTrigger,
   selectWhatsAppAudience,
   validateSafeExternalWebhookUrl,
+  WHATSAPP_LOGS_SHEET_HEADERS,
 } from './whatsapp.ts';
 import type { SheetCustomer } from '../types/calling.ts';
 
@@ -118,6 +123,33 @@ test('resolvePostCallWhatsAppTrigger fires appropriate template for completed, m
   assert.match(bookingRes.messageText, /BK-101/);
 });
 
+test('renderInstantFollowUpMessage appends configured location, payment, brochure, and booking details cleanly', () => {
+  const msg = renderInstantFollowUpMessage({
+    template: 'Namaste {name}! {summary}',
+    name: 'Kabir Mehta',
+    summary: 'Humne aapke B.Tech CSE doubts clear kiye.',
+    includeBookingConfirm: true,
+    booking: {
+      bookingId: 'BK-500',
+      customerName: 'Kabir Mehta',
+      phone: '+919876500001',
+      equipmentItem: 'Campus Visit',
+      detailsQuantity: '2 visitors',
+      preferredDateTime: 'Friday 11 AM',
+      bookingStatus: 'Confirmed',
+      createdAt: new Date().toISOString(),
+    },
+    locationLink: 'https://maps.google.com/?q=Vadodara',
+    paymentLink: 'upi://pay?pa=demo@upi',
+    brochureLink: 'https://example.com/brochure.pdf',
+  });
+  assert.match(msg, /Kabir Mehta/);
+  assert.match(msg, /Booking Confirmed \(BK-500\)/);
+  assert.match(msg, /Location: https:\/\/maps\.google\.com/);
+  assert.match(msg, /Payment \/ UPI: upi:\/\/pay/);
+  assert.match(msg, /Brochure: https:\/\/example\.com\/brochure\.pdf/);
+});
+
 test('buildSafeWaMeUrl and validateSafeExternalWebhookUrl enforce URL safety', () => {
   const url = buildSafeWaMeUrl('9876543210', 'Hello Rahul!');
   assert.equal(url, 'https://wa.me/919876543210?text=Hello%20Rahul!');
@@ -126,4 +158,19 @@ test('buildSafeWaMeUrl and validateSafeExternalWebhookUrl enforce URL safety', (
   assert.equal(validateSafeExternalWebhookUrl('http://127.0.0.1:8080/wa').valid, false);
   assert.equal(validateSafeExternalWebhookUrl('http://169.254.169.254/latest').valid, false);
   assert.equal(validateSafeExternalWebhookUrl('javascript:alert(1)').valid, false);
+});
+
+test('computeJitteredWhatsAppDelayMs and parseWhatsAppLogsSheetValues work reliably', () => {
+  assert.equal(computeJitteredWhatsAppDelayMs(2500, 0), 2500);
+  assert.equal(computeJitteredWhatsAppDelayMs(2500, 1), 3900);
+  assert.equal(computeJitteredWhatsAppDelayMs(100, 0), 800);
+
+  const parsed = parseWhatsAppLogsSheetValues([
+    [...WHATSAPP_LOGS_SHEET_HEADERS],
+    ['wa_1', '17/12/2026, 10:00 AM', 'Rohan Deshmukh', '+919876543210', 'bulk-campaign', 'whatsapp-web-qr', 'sent', 'Namaste Rohan', 'MSG123', ''],
+  ]);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].sheetRowNumber, 2);
+  assert.equal(parsed[0].logId, 'wa_1');
+  assert.equal(buildWhatsAppLogMatchKey({ id: 'WA_1', phone: '+919876543210', timestamp: 'x' }), 'wa_1');
 });

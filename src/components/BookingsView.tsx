@@ -2,15 +2,34 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
   CalendarCheck,
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
   ExternalLink,
   Mic,
+  Phone,
   PhoneIncoming,
   RefreshCw,
   Search,
+  Settings2,
   X,
 } from 'lucide-react';
-import type { BookingStatus, InboundBookingRecord } from '../types/calling';
-import { BOOKINGS_SHEET_TAB_NAME } from '../utils/inboundBookings';
+import type {
+  AgentConfig,
+  BookingStatus,
+  InboundBookingRecord,
+  InboundRequestType,
+  InboundUseCaseMode,
+  ServerCapabilities,
+} from '../types/calling';
+import {
+  BOOKINGS_SHEET_TAB_NAME,
+  formatCallableIndianNumber,
+  getDefaultInboundGreetingForLanguage,
+  getDefaultInboundPromptForLanguage,
+} from '../utils/inboundBookings';
 
 interface BookingsViewProps {
   bookings: InboundBookingRecord[];
@@ -28,9 +47,13 @@ interface BookingsViewProps {
   isGoogleAuthed: boolean;
   geminiConfigured: boolean;
   exotelCallerId: string;
+  capabilities: ServerCapabilities | null;
+  agentConfig: AgentConfig;
   error: string | null;
+  onUpdateConfig: (partial: Partial<AgentConfig>) => void;
   onSyncBookings: (ensureTab?: boolean) => Promise<void>;
   onStartInboundDemo: () => void;
+  onOpenVoiceSettings: () => void;
   onDismissError: () => void;
 }
 
@@ -42,12 +65,26 @@ const BOOKING_STATUS_FILTERS: ReadonlyArray<'ALL' | BookingStatus> = [
   'Cancelled',
 ];
 
-const BOOKING_STATUS_STYLE: Record<BookingStatus, string> = {
-  Confirmed: 'text-emerald-700 font-semibold',
-  'Follow-up': 'text-zinc-900 font-medium',
-  Pending: 'text-amber-700 font-medium',
-  Cancelled: 'text-red-700 font-medium',
+const BOOKING_STATUS_BADGE: Record<BookingStatus, string> = {
+  Confirmed:
+    'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/25',
+  'Follow-up': 'bg-[#F2511F]/12 text-[#F2511F] border-[#F2511F]/25',
+  Pending:
+    'bg-black/5 dark:bg-white/10 text-[#3A3A3C] dark:text-[#C7C7CC] border-black/8 dark:border-white/10',
+  Cancelled: 'bg-red-500/12 text-red-700 dark:text-red-300 border-red-500/25',
 };
+
+const REQUEST_TYPE_BADGE: Record<InboundRequestType, string> = {
+  Reservation: 'bg-black/5 dark:bg-white/10 text-[#0B0B0C] dark:text-[#F5F5F7]',
+  Order: 'bg-[#F2511F]/12 text-[#F2511F]',
+  Booking: 'bg-black/5 dark:bg-white/10 text-[#8A8A8E]',
+};
+
+const USE_CASE_OPTIONS: ReadonlyArray<{ id: InboundUseCaseMode; label: string }> = [
+  { id: 'both', label: 'Reservations & Orders' },
+  { id: 'reservation', label: 'Reservations Only' },
+  { id: 'order', label: 'Product Orders' },
+];
 
 export const BookingsView: React.FC<BookingsViewProps> = ({
   bookings,
@@ -65,13 +102,27 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
   isGoogleAuthed,
   geminiConfigured,
   exotelCallerId,
+  capabilities,
+  agentConfig,
   error,
+  onUpdateConfig,
   onSyncBookings,
   onStartInboundDemo,
+  onOpenVoiceSettings,
   onDismissError,
 }) => {
   const [statusFilter, setStatusFilter] = useState<'ALL' | BookingStatus>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+  const [page, setPage] = useState(1);
+  const [copiedPhone, setCopiedPhone] = useState(false);
+  const [copiedUrlKey, setCopiedUrlKey] = useState<'dynamic' | 'wss' | null>(null);
+  const [showExotelGuide, setShowExotelGuide] = useState(false);
+  const pageSize = 15;
+
+  const formattedNumber = useMemo(
+    () => formatCallableIndianNumber(exotelCallerId),
+    [exotelCallerId]
+  );
 
   const sheetExternalUrl = useMemo(() => {
     if (!connectedSpreadsheetId) return null;
@@ -89,6 +140,7 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
       return (
         item.customerName.toLowerCase().includes(q) ||
         item.phone.toLowerCase().includes(q) ||
+        (item.requestType || '').toLowerCase().includes(q) ||
         item.equipmentItem.toLowerCase().includes(q) ||
         item.detailsQuantity.toLowerCase().includes(q) ||
         item.preferredDateTime.toLowerCase().includes(q) ||
@@ -97,20 +149,80 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
     });
   }, [bookings, statusFilter, searchQuery]);
 
+  const totalPages = Math.max(1, Math.ceil(filteredBookings.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const pagedBookings = filteredBookings.slice((safePage - 1) * pageSize, safePage * pageSize);
+
   const isSheetConnected = Boolean(connectedSpreadsheetId && connectedSheetTitle);
+  const exotelReady = Boolean(capabilities?.exotel.configured);
+  const wsSecretReady = capabilities?.exotel.wsSecretConfigured !== false;
+  const inboundActive = agentConfig.inboundEnabled && exotelReady && geminiConfigured;
+
+  const handleCopy = async (text: string, kind: 'phone' | 'dynamic' | 'wss') => {
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      if (kind === 'phone') {
+        setCopiedPhone(true);
+        window.setTimeout(() => setCopiedPhone(false), 1800);
+      } else {
+        setCopiedUrlKey(kind);
+        window.setTimeout(() => setCopiedUrlKey(null), 1800);
+      }
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleSwitchUseCase = (nextMode: InboundUseCaseMode) => {
+    const prevGreetingDefault = getDefaultInboundGreetingForLanguage(agentConfig.language, {
+      businessName: agentConfig.inboundBusinessName,
+      useCase: agentConfig.inboundUseCase,
+    });
+    const prevPromptDefault = getDefaultInboundPromptForLanguage(agentConfig.language, {
+      businessName: agentConfig.inboundBusinessName,
+      useCase: agentConfig.inboundUseCase,
+    });
+
+    const replaceGreeting =
+      !agentConfig.inboundGreeting.trim() ||
+      agentConfig.inboundGreeting.trim() === prevGreetingDefault.trim();
+    const replacePrompt =
+      !agentConfig.inboundPrompt.trim() ||
+      agentConfig.inboundPrompt.trim() === prevPromptDefault.trim();
+
+    onUpdateConfig({
+      inboundUseCase: nextMode,
+      ...(replaceGreeting
+        ? {
+            inboundGreeting: getDefaultInboundGreetingForLanguage(agentConfig.language, {
+              businessName: agentConfig.inboundBusinessName,
+              useCase: nextMode,
+            }),
+          }
+        : {}),
+      ...(replacePrompt
+        ? {
+            inboundPrompt: getDefaultInboundPromptForLanguage(agentConfig.language, {
+              businessName: agentConfig.inboundBusinessName,
+              useCase: nextMode,
+            }),
+          }
+        : {}),
+    });
+  };
 
   return (
     <div className="space-y-6">
-      {/* Page Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h1 className="font-display text-2xl font-semibold tracking-tight text-zinc-900">
-            Inbound Bookings
-          </h1>
-          <p className="mt-1 text-sm text-zinc-600">
+          <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#0B0B0C] dark:text-[#F5F5F7]">
+            Inbound Bookings &amp; Orders
+          </h2>
+          <p className="mt-1 text-sm text-[#3A3A3C] dark:text-[#C7C7CC]">
             {isSheetConnected
-              ? `Direct ExoPhone customer bookings stored on server and synced automatically to "${connectedSheetTitle}" · ${bookingsSheetTab || BOOKINGS_SHEET_TAB_NAME} tab.`
-              : 'Direct ExoPhone customer bookings are captured automatically—even when this dashboard is closed—and sync to your Bookings tab once a Google Sheet is connected.'}
+              ? `Callers dialing your ExoPhone can book reservations or place product orders, synced to "${connectedSheetTitle}" · ${bookingsSheetTab || BOOKINGS_SHEET_TAB_NAME}.`
+              : 'Callers dialing your ExoPhone can book reservations or place orders automatically, saved on server and synced to your Bookings tab once a sheet is connected.'}
           </p>
         </div>
 
@@ -120,10 +232,10 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
               href={sheetExternalUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 rounded-md border border-zinc-300 bg-white px-3.5 py-2 text-xs font-medium text-zinc-800 hover:bg-zinc-50 transition-colors whitespace-nowrap"
+              className="vd-btn-secondary h-11 px-4 text-xs"
             >
               <ExternalLink className="h-3.5 w-3.5" />
-              Open Bookings Sheet
+              <span>Open Bookings Sheet</span>
             </a>
           )}
 
@@ -132,14 +244,16 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
               type="button"
               onClick={() => void onSyncBookings(!bookingsSheetExists)}
               disabled={isSyncing || !isGoogleAuthed}
-              className="inline-flex items-center gap-1.5 rounded-md border border-zinc-300 bg-white px-3.5 py-2 text-xs font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-50 transition-colors whitespace-nowrap"
+              className="vd-btn-secondary h-11 px-4 text-xs"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-              {isSyncing
-                ? 'Syncing...'
-                : bookingsSheetExists
-                  ? 'Sync Bookings Sheet'
-                  : 'Create Bookings Tab'}
+              <span>
+                {isSyncing
+                  ? 'Syncing...'
+                  : bookingsSheetExists
+                    ? 'Sync Bookings Sheet'
+                    : 'Create Bookings Tab'}
+              </span>
             </button>
           )}
 
@@ -153,108 +267,344 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
                 ? 'Sign in with Google first to test the Inbound Booking Demo'
                 : !geminiConfigured
                   ? 'GEMINI_API_KEY is required on the server'
-                  : 'Simulate an inbound customer booking call in your browser'
+                  : 'Simulate an inbound customer reservation or order call in your browser'
             }
-            className="inline-flex items-center gap-1.5 rounded-md bg-zinc-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-45 transition-colors whitespace-nowrap"
+            className="vd-btn-primary h-11 px-5 text-xs"
           >
             <Mic className="h-3.5 w-3.5" />
-            Test Inbound Demo
+            <span>Test Inbound Demo</span>
           </button>
         </div>
       </div>
 
+      {/* Active Inbound Phone Line Card */}
+      <section
+        aria-label="Active inbound phone line"
+        data-testid="card-inbound-phone-line"
+        className="vd-card p-6 space-y-5"
+      >
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium ${
+                  !agentConfig.inboundEnabled
+                    ? 'border-black/10 dark:border-white/12 bg-black/5 dark:bg-white/10 text-[#3A3A3C] dark:text-[#C7C7CC]'
+                    : inboundActive && wsSecretReady
+                      ? 'border-emerald-500/25 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                      : 'border-[#F2511F]/30 bg-[#F2511F]/12 text-[#F2511F]'
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    !agentConfig.inboundEnabled
+                      ? 'bg-[#8A8A8E]'
+                      : inboundActive && wsSecretReady
+                        ? 'bg-emerald-500'
+                        : 'bg-[#F2511F]'
+                  }`}
+                />
+                {!agentConfig.inboundEnabled
+                  ? 'Inbound Line Paused'
+                  : !exotelReady
+                    ? 'Needs Exotel Credentials'
+                    : !wsSecretReady
+                      ? 'Add EXOTEL_WS_SECRET to Answer Live Calls'
+                      : 'Inbound Calling Active'}
+              </span>
+
+              <span className="text-xs text-[#8A8A8E]">
+                {agentConfig.inboundBusinessName || 'VaaniDial'} · {agentConfig.language} ({agentConfig.voiceName})
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <div>
+                <div className="text-xs text-[#8A8A8E]">
+                  Customers can call this number to reserve or order
+                </div>
+                <div
+                  data-testid="inbound-callable-number"
+                  className="mt-0.5 font-display text-2xl sm:text-3xl font-semibold tracking-tight text-[#0B0B0C] dark:text-[#F5F5F7] font-mono tabular-nums"
+                >
+                  {formattedNumber.display || 'Sign in to view ExoPhone'}
+                </div>
+              </div>
+
+              {formattedNumber.display && (
+                <div className="flex items-center gap-2 pt-2 sm:pt-0">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy(exotelCallerId, 'phone')}
+                    className="vd-btn-secondary h-9 px-3.5 text-xs"
+                  >
+                    {copiedPhone ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-emerald-600" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        <span>Copy Number</span>
+                      </>
+                    )}
+                  </button>
+                  {formattedNumber.telHref && (
+                    <a
+                      href={formattedNumber.telHref}
+                      className="vd-btn-secondary h-9 px-3.5 text-xs"
+                    >
+                      <Phone className="h-3.5 w-3.5 text-[#F2511F]" />
+                      <span>Call</span>
+                    </a>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Right Controls: Activation Switch, Mode Switcher, Script Link */}
+          <div className="flex flex-col gap-3 sm:items-end">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="button"
+                role="switch"
+                aria-checked={agentConfig.inboundEnabled}
+                data-testid="toggle-inbound-enabled"
+                onClick={() => onUpdateConfig({ inboundEnabled: !agentConfig.inboundEnabled })}
+                className={`inline-flex h-9 items-center gap-2 rounded-full border px-3.5 text-xs font-medium transition-colors ${
+                  agentConfig.inboundEnabled
+                    ? 'border-[#0B0B0C] bg-[#0B0B0C] text-white dark:border-white dark:bg-white dark:text-[#0B0B0C]'
+                    : 'border-black/12 dark:border-white/14 bg-white dark:bg-[#151517] text-[#3A3A3C] dark:text-[#C7C7CC]'
+                }`}
+              >
+                <span>{agentConfig.inboundEnabled ? 'Inbound Active' : 'Paused'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={onOpenVoiceSettings}
+                className="vd-btn-secondary h-9 px-3.5 text-xs"
+              >
+                <Settings2 className="h-3.5 w-3.5" />
+                <span>Menu &amp; Script</span>
+              </button>
+            </div>
+
+            <div
+              aria-label="Inbound call handling mode"
+              className="inline-flex flex-wrap items-center gap-1 rounded-full bg-[#FAF9F7] dark:bg-[#1D1D20] p-1 border border-black/6 dark:border-white/8"
+            >
+              {USE_CASE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-testid={`inbound-mode-${opt.id}`}
+                  onClick={() => handleSwitchUseCase(opt.id)}
+                  className={`rounded-full px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                    agentConfig.inboundUseCase === opt.id
+                      ? 'bg-[#0B0B0C] text-white dark:bg-white dark:text-[#0B0B0C]'
+                      : 'text-[#3A3A3C] dark:text-[#C7C7CC] hover:text-[#0B0B0C] dark:hover:text-white'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Exotel Inbound Flow Setup Toggle & URLs */}
+        <div className="border-t border-black/6 dark:border-white/8 pt-4">
+          <button
+            type="button"
+            onClick={() => setShowExotelGuide((v) => !v)}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-[#3A3A3C] dark:text-[#C7C7CC] hover:text-[#F2511F] transition-colors"
+          >
+            <ChevronDown
+              className={`h-3.5 w-3.5 transition-transform ${showExotelGuide ? 'rotate-180' : ''}`}
+            />
+            <span>Exotel Inbound Flow Setup (Connect ExoPhone {formattedNumber.display || 'Number'})</span>
+          </button>
+
+          {showExotelGuide && (
+            <div className="mt-3 grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
+              <div className="rounded-2xl border border-black/6 dark:border-white/8 bg-[#FAF9F7] dark:bg-[#1D1D20] p-4 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-[#0B0B0C] dark:text-[#F5F5F7]">
+                    Option A — Dynamic Voicebot URL (Recommended)
+                  </span>
+                  {capabilities?.exotel.dynamicVoicebotUrl && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopy(capabilities.exotel.dynamicVoicebotUrl || '', 'dynamic')
+                      }
+                      className="inline-flex items-center gap-1 text-xs font-medium text-[#0B0B0C] dark:text-[#F5F5F7] hover:text-[#F2511F]"
+                    >
+                      {copiedUrlKey === 'dynamic' ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-600" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          Copy
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+                <div className="rounded-xl border border-black/6 dark:border-white/8 bg-white dark:bg-[#151517] px-3 py-2 font-mono text-[11px] text-[#3A3A3C] dark:text-[#C7C7CC] break-all">
+                  {capabilities?.exotel.dynamicVoicebotUrl || 'Sign in to load public Dynamic URL'}
+                </div>
+                <p className="text-[11px] text-[#8A8A8E] leading-relaxed">
+                  In Exotel Dashboard → App Bazaar, attach your ExoPhone to App ID{' '}
+                  <span className="font-mono text-[#0B0B0C] dark:text-[#F5F5F7]">
+                    {capabilities?.exotel.appId || '1420128'}
+                  </span>{' '}
+                  with a Voicebot Applet using this Dynamic URL (or Option B WSS URL) followed by a Hangup Applet.
+                </p>
+              </div>
+
+              <div className="rounded-2xl border border-black/6 dark:border-white/8 bg-[#FAF9F7] dark:bg-[#1D1D20] p-4 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-[#0B0B0C] dark:text-[#F5F5F7]">
+                    Option B — Static Voicebot WebSocket URL
+                  </span>
+                  {capabilities?.exotel.voicebotWsUrl && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleCopy(capabilities.exotel.voicebotWsUrl || '', 'wss')
+                      }
+                      className="inline-flex items-center gap-1 text-xs font-medium text-[#0B0B0C] dark:text-[#F5F5F7] hover:text-[#F2511F]"
+                    >
+                      {copiedUrlKey === 'wss' ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-600" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          Copy
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+                <div className="rounded-xl border border-black/6 dark:border-white/8 bg-white dark:bg-[#151517] px-3 py-2 font-mono text-[11px] text-[#3A3A3C] dark:text-[#C7C7CC] break-all">
+                  {capabilities?.exotel.voicebotWsUrl || 'Sign in to load WebSocket URL'}
+                </div>
+                <p className="text-[11px] text-[#8A8A8E] leading-relaxed">
+                  {wsSecretReady
+                    ? 'WebSocket secret (?secret=) is active and automatically appended to both Dynamic and Static URLs.'
+                    : 'Set EXOTEL_WS_SECRET in server environment variables so Exotel WebSocket connections authenticate cleanly.'}
+                </p>
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+
       {error && (
         <div
           role="alert"
-          className="flex items-start justify-between gap-3 rounded-md border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 leading-relaxed"
+          className="flex items-start justify-between gap-3 rounded-[16px] border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-4 py-3 text-xs text-red-700 dark:text-red-300 leading-relaxed"
         >
           <div className="flex items-start gap-2 min-w-0">
-            <AlertCircle className="h-4 w-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
+            <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
             <span className="break-words">{error}</span>
           </div>
           <button
             type="button"
             onClick={onDismissError}
             aria-label="Dismiss bookings error"
-            className="rounded p-0.5 text-red-500 hover:bg-red-100 hover:text-red-700 transition-colors shrink-0"
+            className="rounded-full p-1 hover:bg-red-100 dark:hover:bg-red-900/40 transition-colors shrink-0"
           >
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
       )}
 
-      {/* 4-Column KPI Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 border border-zinc-200 rounded-lg bg-white overflow-hidden">
-        <div className="px-5 py-4 border-b border-r border-zinc-200 lg:border-b-0">
-          <div className="text-xs text-zinc-500">Total Inbound Calls</div>
+      {/* KPI Row */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="vd-card p-5 space-y-1.5">
+          <div className="text-xs font-medium text-[#8A8A8E]">Total Inbound Calls</div>
           <div
             data-testid="kpi-inbound-calls"
-            className="mt-1 font-mono text-2xl font-semibold text-zinc-900 tabular-nums"
+            className="font-display text-3xl font-semibold text-[#0B0B0C] dark:text-[#F5F5F7] tabular-nums text-right"
           >
             {totalInboundCalls}
           </div>
-          <div className="mt-0.5 text-xs text-zinc-500 truncate">
-            {exotelCallerId ? `ExoPhone ${exotelCallerId}` : 'Direct Voicebot stream'}
+          <div className="text-xs text-[#8A8A8E] text-right truncate">
+            {formattedNumber.display ? `Line ${formattedNumber.display}` : 'Direct Voicebot stream'}
           </div>
         </div>
 
-        <div className="px-5 py-4 border-b border-zinc-200 lg:border-b-0 lg:border-r">
-          <div className="text-xs text-zinc-500">Confirmed Bookings</div>
+        <div className="vd-card p-5 space-y-1.5">
+          <div className="text-xs font-medium text-[#8A8A8E]">Confirmed Bookings &amp; Orders</div>
           <div
             data-testid="kpi-confirmed-bookings"
-            className="mt-1 font-mono text-2xl font-semibold text-emerald-700 tabular-nums"
+            className="font-display text-3xl font-semibold text-[#0B0B0C] dark:text-[#F5F5F7] tabular-nums text-right"
           >
             {confirmedBookings}
           </div>
-          <div className="mt-0.5 text-xs text-zinc-500 tabular-nums">
-            {bookings.length} total captured
+          <div className="text-xs font-medium text-[#F2511F] text-right tabular-nums">
+            ▲ {bookings.length} total captured
           </div>
         </div>
 
-        <div className="px-5 py-4 border-r border-zinc-200">
-          <div className="text-xs text-zinc-500">Synced to Sheet</div>
+        <div className="vd-card p-5 space-y-1.5">
+          <div className="text-xs font-medium text-[#8A8A8E]">Synced to Sheet</div>
           <div
             data-testid="kpi-synced-bookings"
-            className="mt-1 font-mono text-2xl font-semibold text-zinc-900 tabular-nums"
+            className="font-display text-3xl font-semibold text-[#0B0B0C] dark:text-[#F5F5F7] tabular-nums text-right"
           >
             {syncedToSheetCount}
           </div>
-          <div className="mt-0.5 text-xs text-zinc-500 truncate">
+          <div className="text-xs text-[#8A8A8E] text-right truncate">
             {isSheetConnected
               ? `${bookingsSheetTab || BOOKINGS_SHEET_TAB_NAME} tab`
               : 'Connect sheet to sync'}
           </div>
         </div>
 
-        <div className="px-5 py-4">
-          <div className="text-xs text-zinc-500">Pending Sheet Sync</div>
+        <div className="vd-card p-5 space-y-1.5">
+          <div className="text-xs font-medium text-[#8A8A8E]">Pending Sheet Sync</div>
           <div
             data-testid="kpi-pending-bookings"
-            className={`mt-1 font-mono text-2xl font-semibold tabular-nums ${
-              pendingSyncCount > 0 ? 'text-amber-700' : 'text-zinc-900'
+            className={`font-display text-3xl font-semibold tabular-nums text-right ${
+              pendingSyncCount > 0 ? 'text-[#F2511F]' : 'text-[#0B0B0C] dark:text-[#F5F5F7]'
             }`}
           >
             {pendingSyncCount}
           </div>
-          <div className="mt-0.5 text-xs text-zinc-500 tabular-nums">
-            {lastSyncedAt ? `Updated ${lastSyncedAt}` : 'Saved durably on server'}
+          <div className="text-xs text-[#8A8A8E] text-right tabular-nums">
+            {lastSyncedAt ? `Updated ${lastSyncedAt}` : 'Saved on server'}
           </div>
         </div>
       </div>
 
       {/* Live Bookings Table */}
-      <section className="rounded-lg border border-zinc-200 bg-white">
-        <div className="flex flex-col gap-3 border-b border-zinc-200 px-5 py-3.5 lg:flex-row lg:items-center lg:justify-between">
-          <div className="flex flex-wrap items-center gap-1 rounded-md bg-zinc-100 p-1 w-fit">
+      <section className="vd-card overflow-hidden">
+        <div className="flex flex-col gap-3 border-b border-black/6 dark:border-white/8 px-6 py-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-wrap items-center gap-1 rounded-full bg-[#FAF9F7] dark:bg-[#1D1D20] p-1 border border-black/6 dark:border-white/8 w-fit">
             {BOOKING_STATUS_FILTERS.map((status) => (
               <button
                 key={status}
                 type="button"
-                onClick={() => setStatusFilter(status)}
-                className={`rounded px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                onClick={() => {
+                  setStatusFilter(status);
+                  setPage(1);
+                }}
+                className={`rounded-full px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                   statusFilter === status
-                    ? 'bg-white text-zinc-900 shadow-xs'
-                    : 'text-zinc-600 hover:text-zinc-900'
+                    ? 'bg-[#0B0B0C] text-white dark:bg-white dark:text-[#0B0B0C]'
+                    : 'text-[#3A3A3C] dark:text-[#C7C7CC] hover:text-[#0B0B0C] dark:hover:text-white'
                 }`}
               >
                 {status === 'ALL' ? `All (${bookings.length})` : status}
@@ -263,72 +613,93 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
           </div>
 
           <div className="relative w-full lg:w-72">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
+            <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8A8A8E]" />
             <input
               type="text"
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setPage(1);
+              }}
               aria-label="Search inbound bookings"
               placeholder="Search customer, phone, item..."
-              className="w-full rounded-md border border-zinc-300 bg-white pl-8 pr-3 py-1.5 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-900 focus:outline-none"
+              className="vd-input w-full pl-10 pr-4 text-xs"
             />
           </div>
         </div>
 
-        <div className="overflow-x-auto">
+        <div className="overflow-x-auto max-h-[580px]">
           <table className="w-full border-collapse text-left">
-            <thead>
-              <tr className="border-b border-zinc-200 bg-zinc-50 text-xs font-medium text-zinc-500">
-                <th className="py-2.5 pl-5 pr-3 whitespace-nowrap">Timestamp</th>
-                <th className="py-2.5 px-3 whitespace-nowrap">Customer Name</th>
-                <th className="py-2.5 px-3 whitespace-nowrap">Phone Number</th>
-                <th className="py-2.5 px-3 whitespace-nowrap">Equipment / Item</th>
-                <th className="py-2.5 px-3 whitespace-nowrap">Details / Quantity</th>
-                <th className="py-2.5 px-3 whitespace-nowrap">Preferred Date &amp; Time</th>
-                <th className="py-2.5 px-3 whitespace-nowrap">Booking Status</th>
-                <th className="py-2.5 pl-3 pr-5 whitespace-nowrap">Call Summary</th>
+            <thead className="sticky top-0 z-10 bg-[#FAF9F7] dark:bg-[#1D1D20] border-b border-black/6 dark:border-white/8">
+              <tr className="text-xs font-medium text-[#8A8A8E]">
+                <th className="py-3 pl-6 pr-3 whitespace-nowrap">Timestamp</th>
+                <th className="py-3 px-3 whitespace-nowrap">Customer Name</th>
+                <th className="py-3 px-3 whitespace-nowrap">Phone Number</th>
+                <th className="py-3 px-3 whitespace-nowrap">Equipment / Item</th>
+                <th className="py-3 px-3 whitespace-nowrap">Details / Quantity</th>
+                <th className="py-3 px-3 whitespace-nowrap">Preferred Date &amp; Time</th>
+                <th className="py-3 px-3 whitespace-nowrap">Booking Status</th>
+                <th className="py-3 pl-3 pr-6 whitespace-nowrap">Call Summary</th>
               </tr>
             </thead>
-            {filteredBookings.length > 0 && (
-              <tbody className="divide-y divide-zinc-100 text-sm">
-                {filteredBookings.map((item) => (
-                  <tr key={item.id} className="hover:bg-zinc-50/70 transition-colors">
-                    <td className="py-3 pl-5 pr-3 font-mono text-xs text-zinc-500 tabular-nums whitespace-nowrap">
+            {pagedBookings.length > 0 && (
+              <tbody className="divide-y divide-black/6 dark:divide-white/8 text-sm">
+                {pagedBookings.map((item) => (
+                  <tr
+                    key={item.id}
+                    className="hover:bg-[#FAF9F7]/70 dark:hover:bg-white/3 transition-colors"
+                  >
+                    <td className="py-3.5 pl-6 pr-3 font-mono text-xs text-[#8A8A8E] tabular-nums whitespace-nowrap">
                       {item.timestamp || '—'}
                     </td>
-                    <td className="py-3 px-3 whitespace-nowrap">
-                      <div className="font-medium text-zinc-900">{item.customerName}</div>
+                    <td className="py-3.5 px-3 whitespace-nowrap">
+                      <div className="font-medium text-[#0B0B0C] dark:text-[#F5F5F7]">
+                        {item.customerName}
+                      </div>
                       {item.callSid && (
-                        <div className="font-mono text-[11px] text-zinc-400 truncate max-w-[140px]">
-                          {item.callSid.startsWith('inbound_demo_') ? 'Inbound Demo' : 'ExoPhone Call'}
+                        <div className="font-mono text-[11px] text-[#8A8A8E] truncate max-w-[140px]">
+                          {item.callSid.startsWith('inbound_demo_')
+                            ? 'Inbound Demo'
+                            : 'ExoPhone Call'}
                         </div>
                       )}
                     </td>
-                    <td className="py-3 px-3 font-mono text-xs text-zinc-800 tabular-nums whitespace-nowrap">
+                    <td className="py-3.5 px-3 font-mono text-xs text-[#3A3A3C] dark:text-[#C7C7CC] tabular-nums whitespace-nowrap">
                       {item.phone || '—'}
                     </td>
-                    <td className="py-3 px-3 text-xs font-medium text-zinc-900 max-w-[200px]">
-                      <div className="truncate" title={item.equipmentItem}>
-                        {item.equipmentItem}
+                    <td className="py-3.5 px-3 text-xs font-medium text-[#0B0B0C] dark:text-[#F5F5F7] max-w-[220px]">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {item.requestType && (
+                          <span
+                            className={`inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[10px] font-medium ${REQUEST_TYPE_BADGE[item.requestType]}`}
+                          >
+                            {item.requestType}
+                          </span>
+                        )}
+                        <span className="truncate" title={item.equipmentItem}>
+                          {item.equipmentItem}
+                        </span>
                       </div>
                     </td>
-                    <td className="py-3 px-3 text-xs text-zinc-700 max-w-[200px]">
+                    <td className="py-3.5 px-3 text-xs text-[#3A3A3C] dark:text-[#C7C7CC] max-w-[200px]">
                       <div className="truncate" title={item.detailsQuantity}>
                         {item.detailsQuantity || '—'}
                       </div>
                     </td>
-                    <td className="py-3 px-3 text-xs text-zinc-800 whitespace-nowrap">
+                    <td className="py-3.5 px-3 text-xs text-[#0B0B0C] dark:text-[#F5F5F7] whitespace-nowrap">
                       {item.preferredDateTime || '—'}
                     </td>
-                    <td className="py-3 px-3 text-xs whitespace-nowrap">
-                      <div className={BOOKING_STATUS_STYLE[item.bookingStatus]}>
+                    <td className="py-3.5 px-3 text-xs whitespace-nowrap space-y-1">
+                      <span
+                        className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${BOOKING_STATUS_BADGE[item.bookingStatus]}`}
+                      >
                         {item.bookingStatus}
-                      </div>
-                      <div className="text-[11px] text-zinc-400">
+                      </span>
+                      <div className="text-[11px] text-[#8A8A8E]">
                         {item.sheetSynced ? 'Synced to Sheet' : 'Saved on Server'}
                       </div>
                     </td>
-                    <td className="py-3 pl-3 pr-5 text-xs text-zinc-600 max-w-xs">
+                    <td className="py-3.5 pl-3 pr-6 text-xs text-[#3A3A3C] dark:text-[#C7C7CC] max-w-xs">
                       <div className="line-clamp-2" title={item.summary}>
                         {item.summary || '—'}
                       </div>
@@ -343,26 +714,51 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
         {filteredBookings.length === 0 && (
           <div className="px-6 py-14 text-center">
             <div className="mx-auto max-w-md space-y-2">
-              <div className="inline-flex items-center justify-center gap-1.5 font-display text-sm font-semibold text-zinc-900">
+              <span className="inline-flex h-10 w-10 items-center justify-center rounded-full bg-[#FAF9F7] dark:bg-[#1D1D20] border border-black/8 dark:border-white/10 text-[#8A8A8E]">
                 {bookings.length === 0 ? (
-                  <>
-                    <PhoneIncoming className="h-4 w-4 text-zinc-500" />
-                    <span>No Inbound Bookings Yet</span>
-                  </>
+                  <PhoneIncoming className="h-4 w-4" aria-hidden="true" />
                 ) : (
-                  <>
-                    <CalendarCheck className="h-4 w-4 text-zinc-500" />
-                    <span>No Matching Bookings</span>
-                  </>
+                  <CalendarCheck className="h-4 w-4" aria-hidden="true" />
                 )}
+              </span>
+              <div className="font-display text-sm font-semibold text-[#0B0B0C] dark:text-[#F5F5F7]">
+                {bookings.length === 0 ? 'No Inbound Bookings Yet' : 'No Matching Bookings'}
               </div>
-              <p className="text-xs text-zinc-500 leading-relaxed">
+              <p className="text-xs text-[#8A8A8E] leading-relaxed">
                 {bookings.length === 0
                   ? `When a customer dials your ExoPhone${
                       exotelCallerId ? ` (${exotelCallerId})` : ''
-                    } or you run an Inbound Booking Demo, VaaniDial collects their name, equipment/service, quantity/details, and preferred slot, saves it durably on the server, and syncs it to the "${BOOKINGS_SHEET_TAB_NAME}" tab.`
+                    } or you run an Inbound Booking Demo, VaaniDial captures their booking and syncs it to "${BOOKINGS_SHEET_TAB_NAME}".`
                   : 'No bookings match your current status filter or search query.'}
               </p>
+            </div>
+          </div>
+        )}
+
+        {filteredBookings.length > pageSize && (
+          <div className="flex items-center justify-between border-t border-black/6 dark:border-white/8 px-6 py-3 text-xs text-[#8A8A8E]">
+            <span className="tabular-nums">
+              Page {safePage} of {totalPages} · {filteredBookings.length} bookings
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                aria-label="Previous page"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-black/10 dark:border-white/12 bg-white dark:bg-[#151517] disabled:opacity-40"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                aria-label="Next page"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-full border border-black/10 dark:border-white/12 bg-white dark:bg-[#151517] disabled:opacity-40"
+              >
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
             </div>
           </div>
         )}

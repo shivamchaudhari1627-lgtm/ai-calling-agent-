@@ -1,10 +1,12 @@
-import React from 'react';
-import { RefreshCw } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Clock, Loader2, RefreshCw, Save } from 'lucide-react';
 import type {
   AgentConfig,
   ServerCapabilities,
   SheetColumnMap,
+  WorkspaceSettings,
 } from '../types/calling';
+import { buildDefaultWorkspaceSettings, evaluateCallingWindow } from '../utils/callingWindow';
 import { GoogleSignInButton } from './GoogleSignInButton';
 
 interface SheetSettingsViewProps {
@@ -21,6 +23,9 @@ interface SheetSettingsViewProps {
   sheetError: string | null;
   agentConfig: AgentConfig;
   capabilities: ServerCapabilities | null;
+  workspaceSettings?: WorkspaceSettings;
+  isSavingWorkspaceSettings?: boolean;
+  onSaveWorkspaceSettings?: (partial: Partial<WorkspaceSettings>) => Promise<unknown>;
   onGoogleSignIn: () => void;
   onGoogleSignOut: () => void;
   onChangeSheetUrl: (val: string) => void;
@@ -44,6 +49,9 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
   sheetError,
   agentConfig,
   capabilities,
+  workspaceSettings,
+  isSavingWorkspaceSettings = false,
+  onSaveWorkspaceSettings,
   onGoogleSignIn,
   onGoogleSignOut,
   onChangeSheetUrl,
@@ -53,6 +61,17 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
   onUpdateConfig,
 }) => {
   const isAuthed = Boolean(googleUserEmail);
+  const [localWs, setLocalWs] = useState<WorkspaceSettings>(
+    () => workspaceSettings ?? buildDefaultWorkspaceSettings()
+  );
+
+  useEffect(() => {
+    if (workspaceSettings) {
+      setLocalWs(workspaceSettings);
+    }
+  }, [workspaceSettings]);
+
+  const windowEval = evaluateCallingWindow(localWs);
 
   const detectedMappings = columnMap
     ? [
@@ -65,27 +84,30 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
         { label: 'Call Status', index: columnMap.statusIndex },
         { label: 'DND / Opt-Out', index: columnMap.dndIndex },
         { label: 'Call Summary (Write-back)', index: columnMap.summaryIndex },
+        { label: 'Lead Tier (Write-back)', index: columnMap.leadTierIndex ?? -1 },
+        { label: 'Lead Score (Write-back)', index: columnMap.leadScoreIndex ?? -1 },
+        { label: 'Last Called', index: columnMap.lastCalledIndex },
       ]
     : [];
 
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="font-display text-2xl font-semibold tracking-tight text-zinc-900">
+        <h2 className="font-display text-2xl sm:text-3xl font-semibold text-[#0B0B0C] dark:text-[#F5F5F7]">
           Sheet Settings
-        </h1>
-        <p className="mt-1 text-sm text-zinc-600">
+        </h2>
+        <p className="mt-1 text-sm text-[#3A3A3C] dark:text-[#C7C7CC]">
           Manage your Google Sheets authentication, live auto-sync schedule, detected columns, and required backend credentials.
         </p>
       </div>
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        <section className="xl:col-span-7 rounded-lg border border-zinc-200 bg-white p-6 space-y-5">
+        <section className="xl:col-span-7 vd-card p-6 space-y-5">
           <div>
-            <h2 className="font-display text-sm font-semibold text-zinc-900">
-              Google Account & Spreadsheet Link
-            </h2>
-            <p className="mt-1 text-xs text-zinc-500">
+            <h3 className="font-display text-base font-semibold text-[#0B0B0C] dark:text-[#F5F5F7]">
+              Google Account &amp; Spreadsheet Link
+            </h3>
+            <p className="mt-1 text-xs text-[#8A8A8E]">
               Your OAuth token is held strictly in browser memory and forwarded to the server only to verify and update rows in your sheet.
             </p>
           </div>
@@ -108,12 +130,12 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
               }
               void onSyncSheet();
             }}
-            className="space-y-4 border-t border-zinc-100 pt-4"
+            className="space-y-4 border-t border-black/6 dark:border-white/8 pt-5"
           >
             <div className="space-y-1.5">
               <label
                 htmlFor="settings-sheet-url"
-                className="block text-xs font-medium text-zinc-700"
+                className="block text-xs font-medium text-[#3A3A3C] dark:text-[#C7C7CC]"
               >
                 Google Sheets URL
               </label>
@@ -123,7 +145,7 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
                 value={spreadsheetUrlInput}
                 onChange={(e) => onChangeSheetUrl(e.target.value)}
                 placeholder="https://docs.google.com/spreadsheets/d/..."
-                className="w-full rounded-md border border-zinc-300 bg-white px-3 py-2 font-mono text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-zinc-900 focus:outline-none"
+                className="vd-input w-full font-mono text-xs"
               />
             </div>
 
@@ -131,7 +153,7 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
               <div className="space-y-1.5">
                 <label
                   htmlFor="settings-tab-select"
-                  className="block text-xs font-medium text-zinc-700"
+                  className="block text-xs font-medium text-[#3A3A3C] dark:text-[#C7C7CC]"
                 >
                   Worksheet Tab
                 </label>
@@ -146,7 +168,7 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
                       void onSyncSheet(nextTab);
                     }
                   }}
-                  className="w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-xs text-zinc-900 disabled:bg-zinc-50 focus:border-zinc-900 focus:outline-none"
+                  className="vd-input w-full text-xs disabled:opacity-60"
                 >
                   {availableTabs.length === 0 ? (
                     <option value="">
@@ -167,7 +189,7 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
               <div className="space-y-1.5">
                 <label
                   htmlFor="settings-sync-interval"
-                  className="block text-xs font-medium text-zinc-700"
+                  className="block text-xs font-medium text-[#3A3A3C] dark:text-[#C7C7CC]"
                 >
                   Automatic Sheet Sync
                 </label>
@@ -179,7 +201,7 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
                       autoSyncIntervalSeconds: Number(e.target.value),
                     })
                   }
-                  className="w-full rounded-md border border-zinc-300 bg-white px-3 py-2 text-xs text-zinc-900 focus:border-zinc-900 focus:outline-none"
+                  className="vd-input w-full text-xs"
                 >
                   <option value={15}>Every 15 seconds (Recommended)</option>
                   <option value={30}>Every 30 seconds</option>
@@ -190,7 +212,7 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
             </div>
 
             {sheetError && (
-              <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+              <div className="rounded-xl border border-red-500/20 bg-red-500/8 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
                 {sheetError}
               </div>
             )}
@@ -199,67 +221,231 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
               <button
                 type="submit"
                 disabled={isSyncing || isGoogleSigningIn}
-                className="inline-flex items-center gap-1.5 rounded-md bg-zinc-900 px-4 py-2 text-xs font-medium text-white hover:bg-zinc-800 disabled:opacity-45 transition-colors"
+                className="vd-btn-primary h-11 px-5 text-xs"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
-                {isSyncing
-                  ? 'Syncing...'
-                  : !isAuthed
-                    ? 'Sign in & Connect Sheet'
-                    : 'Sync Sheet Now'}
+                <span>
+                  {isSyncing
+                    ? 'Syncing...'
+                    : !isAuthed
+                      ? 'Sign in & Connect Sheet'
+                      : 'Sync Sheet Now'}
+                </span>
               </button>
 
               {connectedSheetTitle && (
                 <button
                   type="button"
                   onClick={onDisconnectSheet}
-                  className="rounded-md border border-zinc-300 bg-white px-3.5 py-2 text-xs font-medium text-zinc-700 hover:bg-zinc-50 transition-colors"
+                  className="vd-btn-secondary h-11 px-4 text-xs"
                 >
                   Disconnect Sheet
                 </button>
               )}
 
               {lastSyncedAt && (
-                <span className="text-xs text-zinc-500 tabular-nums">
+                <span className="text-xs text-[#8A8A8E] tabular-nums">
                   Last synced: {lastSyncedAt}
                 </span>
               )}
             </div>
           </form>
+
+          {onSaveWorkspaceSettings && (
+            <div className="border-t border-black/6 dark:border-white/8 pt-5 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Clock className="h-4 w-4 text-[#F2511F] shrink-0" />
+                  <div>
+                    <h3 className="font-display text-base font-semibold text-[#0B0B0C] dark:text-[#F5F5F7]">
+                      Calling Window (IST) &amp; ROI Cost Rates
+                    </h3>
+                    <p className="text-xs text-[#8A8A8E]">
+                      Guards outbound calls &amp; automated follow-ups against late-night dialing, and configures ROI cost assumptions.
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-medium shrink-0 ${
+                    windowEval.allowed
+                      ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-amber-500/12 text-amber-700 dark:text-amber-300'
+                  }`}
+                >
+                  {windowEval.allowed ? 'Inside Window' : 'Outside Window'} ({windowEval.currentIstClock})
+                </span>
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-xs text-[#3A3A3C] dark:text-[#C7C7CC] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={localWs.enforceCallingWindow}
+                  onChange={(e) =>
+                    setLocalWs((prev) => ({ ...prev, enforceCallingWindow: e.target.checked }))
+                  }
+                  className="h-4 w-4 rounded border-black/20 accent-[#F2511F]"
+                />
+                <span>Enforce permitted IST calling window for outbound dialing &amp; WhatsApp queue</span>
+              </label>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="ws-start-ist"
+                    className="block text-xs font-medium text-[#3A3A3C] dark:text-[#C7C7CC]"
+                  >
+                    Calling Start (IST)
+                  </label>
+                  <input
+                    id="ws-start-ist"
+                    type="time"
+                    value={localWs.callingWindowStartIst}
+                    onChange={(e) =>
+                      setLocalWs((prev) => ({ ...prev, callingWindowStartIst: e.target.value }))
+                    }
+                    className="vd-input w-full font-mono text-xs"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="ws-end-ist"
+                    className="block text-xs font-medium text-[#3A3A3C] dark:text-[#C7C7CC]"
+                  >
+                    Calling End (IST)
+                  </label>
+                  <input
+                    id="ws-end-ist"
+                    type="time"
+                    value={localWs.callingWindowEndIst}
+                    onChange={(e) =>
+                      setLocalWs((prev) => ({ ...prev, callingWindowEndIst: e.target.value }))
+                    }
+                    className="vd-input w-full font-mono text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="ws-exotel-rate"
+                    className="block text-xs font-medium text-[#3A3A3C] dark:text-[#C7C7CC]"
+                  >
+                    Exotel (₹ / min)
+                  </label>
+                  <input
+                    id="ws-exotel-rate"
+                    type="number"
+                    min={0}
+                    step="0.05"
+                    value={localWs.exotelRatePerMinInr}
+                    onChange={(e) =>
+                      setLocalWs((prev) => ({
+                        ...prev,
+                        exotelRatePerMinInr: Math.max(0, Number(e.target.value) || 0),
+                      }))
+                    }
+                    className="vd-input w-full font-mono text-xs"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="ws-gemini-rate"
+                    className="block text-xs font-medium text-[#3A3A3C] dark:text-[#C7C7CC]"
+                  >
+                    Gemini Voice (₹ / min)
+                  </label>
+                  <input
+                    id="ws-gemini-rate"
+                    type="number"
+                    min={0}
+                    step="0.05"
+                    value={localWs.geminiCostPerMinInr}
+                    onChange={(e) =>
+                      setLocalWs((prev) => ({
+                        ...prev,
+                        geminiCostPerMinInr: Math.max(0, Number(e.target.value) || 0),
+                      }))
+                    }
+                    className="vd-input w-full font-mono text-xs"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="ws-human-rate"
+                    className="block text-xs font-medium text-[#3A3A3C] dark:text-[#C7C7CC]"
+                  >
+                    Staff Baseline (₹ / hr)
+                  </label>
+                  <input
+                    id="ws-human-rate"
+                    type="number"
+                    min={0}
+                    step="10"
+                    value={localWs.humanHourlyCostInr}
+                    onChange={(e) =>
+                      setLocalWs((prev) => ({
+                        ...prev,
+                        humanHourlyCostInr: Math.max(0, Number(e.target.value) || 0),
+                      }))
+                    }
+                    className="vd-input w-full font-mono text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end">
+                <button
+                  type="button"
+                  disabled={!isAuthed || isSavingWorkspaceSettings}
+                  onClick={() => void onSaveWorkspaceSettings(localWs)}
+                  className="vd-btn-primary h-10 px-4 text-xs"
+                >
+                  {isSavingWorkspaceSettings ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Save className="h-3.5 w-3.5" />
+                  )}
+                  <span>Save Workspace Settings</span>
+                </button>
+              </div>
+            </div>
+          )}
         </section>
 
         <section className="xl:col-span-5 space-y-5">
-          <div className="rounded-lg border border-zinc-200 bg-white p-6 space-y-3.5">
+          <div className="vd-card p-6 space-y-3.5">
             <div>
-              <h2 className="font-display text-sm font-semibold text-zinc-900">
+              <h3 className="font-display text-base font-semibold text-[#0B0B0C] dark:text-[#F5F5F7]">
                 Detected Sheet Columns
-              </h2>
-              <p className="mt-1 text-xs text-zinc-500">
+              </h3>
+              <p className="mt-1 text-xs text-[#8A8A8E]">
                 Row 1 headers are automatically mapped; extra columns are displayed dynamically in the customer table.
               </p>
             </div>
 
             {!columnMap ? (
-              <div className="text-xs text-zinc-500 py-2">
-                Connect a Google Sheet to inspect detected columns. If your sheet does not yet have a <span className="font-mono text-zinc-800">Call Status</span> column, one will be added automatically when the first call updates status.
+              <div className="text-xs text-[#8A8A8E] py-2 leading-relaxed">
+                Connect a Google Sheet to inspect detected columns. If your sheet does not yet have a{' '}
+                <span className="font-mono text-[#0B0B0C] dark:text-[#F5F5F7]">Call Status</span> column, one will be added automatically when the first call updates status.
               </div>
             ) : (
-              <dl className="divide-y divide-zinc-100 text-xs">
+              <dl className="divide-y divide-black/6 dark:divide-white/8 text-xs">
                 {detectedMappings.map((item) => (
                   <div
                     key={item.label}
-                    className="flex items-center justify-between gap-4 py-2"
+                    className="flex items-center justify-between gap-4 py-2.5"
                   >
-                    <dt className="text-zinc-500">{item.label}</dt>
-                    <dd className="font-mono text-zinc-900">
+                    <dt className="text-[#8A8A8E]">{item.label}</dt>
+                    <dd className="font-mono text-[#0B0B0C] dark:text-[#F5F5F7]">
                       {item.index >= 0 ? headers[item.index] : 'Not present'}
                     </dd>
                   </div>
                 ))}
                 {columnMap.extraColumns.length > 0 && (
-                  <div className="flex items-center justify-between gap-4 py-2">
-                    <dt className="text-zinc-500">Additional Columns</dt>
-                    <dd className="font-mono text-zinc-800 text-right">
+                  <div className="flex items-center justify-between gap-4 py-2.5">
+                    <dt className="text-[#8A8A8E]">Additional Columns</dt>
+                    <dd className="font-mono text-[#3A3A3C] dark:text-[#C7C7CC] text-right">
                       {columnMap.extraColumns.map((c) => c.header).join(', ')}
                     </dd>
                   </div>
@@ -268,36 +454,42 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
             )}
           </div>
 
-          <div className="rounded-lg border border-zinc-200 bg-white p-6 space-y-3">
-            <h2 className="font-display text-sm font-semibold text-zinc-900">
+          <div className="vd-card p-6 space-y-3">
+            <h3 className="font-display text-base font-semibold text-[#0B0B0C] dark:text-[#F5F5F7]">
               Integration Readiness
-            </h2>
-            <dl className="space-y-2 text-xs">
+            </h3>
+            <dl className="space-y-2.5 text-xs">
               <div className="flex items-center justify-between gap-4">
-                <dt className="text-zinc-500">Google Sheets API OAuth</dt>
-                <dd className={isAuthed ? 'font-medium text-emerald-700' : 'text-zinc-600'}>
+                <dt className="text-[#8A8A8E]">Google Sheets API OAuth</dt>
+                <dd
+                  className={
+                    isAuthed
+                      ? 'font-medium text-emerald-600 dark:text-emerald-400'
+                      : 'text-[#8A8A8E]'
+                  }
+                >
                   {isAuthed ? 'Signed In' : 'Sign-in Required'}
                 </dd>
               </div>
               <div className="flex items-center justify-between gap-4">
-                <dt className="text-zinc-500">Exotel Telephony Secrets</dt>
+                <dt className="text-[#8A8A8E]">Exotel Telephony Secrets</dt>
                 <dd
                   className={
                     capabilities?.exotel.configured
-                      ? 'font-medium text-emerald-700'
-                      : 'font-medium text-red-700'
+                      ? 'font-medium text-emerald-600 dark:text-emerald-400'
+                      : 'font-medium text-red-600 dark:text-red-400'
                   }
                 >
                   {capabilities?.exotel.configured ? 'Ready' : 'Configure in Secrets'}
                 </dd>
               </div>
               <div className="flex items-center justify-between gap-4">
-                <dt className="text-zinc-500">Gemma 4 AI &amp; STT/TTS</dt>
+                <dt className="text-[#8A8A8E]">Gemini AI &amp; Voice</dt>
                 <dd
                   className={
                     capabilities?.geminiConfigured
-                      ? 'font-medium text-emerald-700'
-                      : 'font-medium text-red-700'
+                      ? 'font-medium text-emerald-600 dark:text-emerald-400'
+                      : 'font-medium text-red-600 dark:text-red-400'
                   }
                 >
                   {capabilities?.geminiConfigured ? 'Ready' : 'Configure GEMINI_API_KEY'}

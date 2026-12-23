@@ -5,6 +5,7 @@ import type {
   SheetCustomer,
 } from '../types/calling';
 import { detectMemberGender } from './memberGrouping.ts';
+import { normalizeLeadScore, normalizeLeadTier } from './leadScoring.ts';
 
 export const CALL_STATUSES: readonly CallStatus[] = [
   'Pending',
@@ -108,6 +109,36 @@ export function normalizeIndianPhone(raw: string): {
     valid: false,
     normalized: trimmed,
     error: 'Invalid phone number format',
+  };
+}
+
+/**
+ * Strictly validates and normalizes Indian mobile numbers (+91XXXXXXXXXX) for outbound calls.
+ * Rejects non-Indian country codes and malformed numbers.
+ */
+export function normalizeStrictIndianPhone(raw: string): {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+} {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) {
+    return { valid: false, normalized: '', error: 'Missing phone number.' };
+  }
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length === 10 && /^[6-9]\d{9}$/.test(digits)) {
+    return { valid: true, normalized: `+91${digits}` };
+  }
+  if (digits.length === 11 && digits.startsWith('0') && /^[6-9]\d{9}$/.test(digits.slice(1))) {
+    return { valid: true, normalized: `+91${digits.slice(1)}` };
+  }
+  if (digits.length === 12 && digits.startsWith('91') && /^[6-9]\d{9}$/.test(digits.slice(2))) {
+    return { valid: true, normalized: `+${digits}` };
+  }
+  return {
+    valid: false,
+    normalized: '',
+    error: 'Only valid Indian mobile numbers (+91 / 10 digits) are permitted for outbound calls.',
   };
 }
 
@@ -233,6 +264,16 @@ export function detectSheetColumns(rawHeaders: string[]): SheetColumnMap {
     [/^call\s*duration$/, /^duration$/],
     used
   );
+  const leadTierIndex = matchHeader(
+    headers,
+    [/^lead\s*tier$/, /^lead\s*priority$/, /^tier$/],
+    used
+  );
+  const leadScoreIndex = matchHeader(
+    headers,
+    [/^lead\s*score$/, /^score$/],
+    used
+  );
 
   const extraColumns: Array<{ index: number; header: string }> = [];
   headers.forEach((header, index) => {
@@ -256,6 +297,8 @@ export function detectSheetColumns(rawHeaders: string[]): SheetColumnMap {
     summaryIndex,
     lastCalledIndex,
     durationIndex,
+    leadTierIndex,
+    leadScoreIndex,
     extraColumns,
   } as SheetColumnMap;
 }
@@ -339,6 +382,9 @@ export function parseSheetValuesToCustomers(values: string[][]): {
       extraFields,
     });
 
+    const leadTier = normalizeLeadTier(getCell(columnMap.leadTierIndex ?? -1));
+    const leadScore = normalizeLeadScore(getCell(columnMap.leadScoreIndex ?? -1));
+
     const rowNumber = i + 1;
     customers.push({
       id: `row_${rowNumber}`,
@@ -355,6 +401,8 @@ export function parseSheetValuesToCustomers(values: string[][]): {
       status,
       dndBlocked: dndCheck.blocked,
       dndReason: dndCheck.reason,
+      ...(leadTier ? { leadTier } : {}),
+      ...(typeof leadScore === 'number' ? { leadScore } : {}),
       extraFields,
       rawRow: row,
     });
@@ -447,29 +495,32 @@ export function isLegacyGenericOutboundPrompt(prompt: string): boolean {
 export function getDefaultPromptForLanguage(language: ConversationLanguage): string {
   if (language === 'Hindi') {
     return (
-      'आप पारुल यूनिवर्सिटी (Parul University, वडोदरा) की एक विनम्र, मददगार एडमिशन काउंसलर हैं। ' +
+      'आप पारुल यूनिवर्सिटी (Parul University, वडोदरा) की एक विनम्र, मददगार AI एडमिशन असिस्टेंट हैं। ' +
+      'कॉल की शुरुआत में ही स्पष्ट रूप से बताएं कि आप एक AI असिस्टेंट हैं और यह कॉल क्वालिटी के लिए रिकॉर्ड की जा सकती है। ' +
       'गूगल शीट से लिए गए छात्र के सही नाम का उपयोग करके सम्मानपूर्वक नमस्ते करें और पूछें कि क्या अभी बात करने के लिए 1-2 मिनट का समय है। ' +
       'एक बार में केवल एक छोटा सवाल पूछें — छात्र की 12वीं/ग्रेजुएशन स्ट्रीम, करियर इंटरेस्ट और पसंदीदा कोर्स को ध्यान से समझें और उसी के अनुसार पारुल यूनिवर्सिटी के उपयुक्त कोर्स सुझाएं। ' +
       'एक ही सवाल या बात कभी दोबारा न दोहराएं। पारुल यूनिवर्सिटी की फीस, कटऑफ, स्कॉलरशिप या प्लेसमेंट के कोई भी नंबर मन से न बनाएं; ' +
       'अगर सटीक फीस या ब्रोशर मांगा जाए तो विनम्रता से कहें कि आधिकारिक ब्रोशर व फीस डिटेल एडमिशन टीम व्हाट्सएप या कॉलबैक पर साझा करेगी। ' +
-      'अगर छात्र व्यस्त हों या रुचि न दिखाएं या बातचीत पूरी हो जाए, तो विनम्र धन्यवाद कहकर कॉल समाप्त करें।'
+      'अगर छात्र कॉल बंद करने या DND करने को कहें, या व्यस्त हों या बातचीत पूरी हो जाए, तो विनम्र धन्यवाद कहकर कॉल समाप्त करें।'
     );
   }
   if (language === 'English') {
     return (
-      'You are a warm, professional Admission Counsellor from Parul University (Vadodara, Gujarat). ' +
+      'You are a warm, professional AI Admission Assistant from Parul University (Vadodara, Gujarat). ' +
+      'At the start of the call, clearly identify yourself as an AI assistant and mention that the call may be recorded. ' +
       'Greet the student politely by their exact name from the Google Sheet and ask if they have a minute to talk about admission options. ' +
       'Ask strictly ONE question at a time: listen carefully to their academic stream (12th/graduation) and career interests, respond directly to what they say, and recommend relevant Parul University programs accordingly. ' +
       'Never repeat questions or sentences already covered. Never make up exact fees, cutoffs, scholarship percentages, or placement stats—if asked for exact figures, let them know the Parul University admissions team will share the official brochure and current fee details. ' +
-      'When the conversation is complete or the student is busy/not interested, thank them warmly and end the call politely.'
+      'If the caller asks to stop calling or put them on DND, apologize politely, confirm DND, and end the call immediately. When the conversation is complete or the student is busy/not interested, thank them warmly and end the call politely.'
     );
   }
   return (
-    'Aap Parul University (Vadodara, Gujarat) ki polite aur helpful Admission Counsellor hain. ' +
+    'Aap Parul University (Vadodara, Gujarat) ki polite aur helpful AI Admission Assistant hain. ' +
+    'Call ki shuruat mein hi clearly batayein ki aap ek AI assistant hain aur yeh call quality ke liye record ki ja sakti hai. ' +
     'Google Sheet mein diye gaye student ke exact naam ke saath warmly Namaste bolein aur poochein ki kya abhi 1 minute baat karne ka sahi time hai. ' +
     'Ek baar mein sirf EK chhota sawaal poochein: student ki 12th/graduation stream aur career interest ko dhyaan se samjhein aur uske hisaab se Parul University ke relevant courses suggest karein. ' +
     'Pehle puchhe gaye sawaal ya sentences kabhi repeat mat karein. Parul University ki fees, cutoff, scholarship ya placement ke numbers kabhi khud se mat banayein — agar exact fee ya brochure detail poochein toh politely batayein ki official brochure aur fee sheet admissions team WhatsApp ya callback par share karegi. ' +
-    'Student busy ho, interested na ho, ya baat complete ho jaaye, toh politely thank you bolkar call end karein.'
+    'Agar student calls band karne ya DND karne ko kahein, ya busy/not interested ho ya baat complete ho jaaye, toh politely thank you bolkar call end karein.'
   );
 }
 
