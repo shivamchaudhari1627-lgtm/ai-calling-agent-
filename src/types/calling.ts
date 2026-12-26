@@ -33,7 +33,7 @@ export interface WorkspaceSettings {
   callingWindowStartIst: string; // HH:mm in IST, e.g. "09:00"
   callingWindowEndIst: string; // HH:mm in IST, e.g. "21:00"
   enforceCallingWindow: boolean;
-  exotelRatePerMinInr: number;
+  telephonyRatePerMinInr: number;
   geminiCostPerMinInr: number;
   humanHourlyCostInr: number;
   updatedAt?: string;
@@ -257,13 +257,16 @@ export interface AgentConfig {
 
 export interface ServerCapabilities {
   geminiConfigured: boolean;
-  exotel: {
+  telephony: {
+    provider: 'plivo';
     configured: boolean;
     appId: string;
     callerId: string;
-    subdomain: string;
-    voicebotWsUrl: string;
-    dynamicVoicebotUrl?: string;
+    apiHost: string;
+    streamWsUrl: string;
+    answerUrl?: string;
+    webhookUrl?: string;
+    sampleRate: number;
     wsSecretConfigured?: boolean;
     inboundEnabled?: boolean;
   };
@@ -290,11 +293,11 @@ export interface SheetSyncResult {
   syncedAt: string;
 }
 
-export interface ExotelDiagnosticsResult {
+export interface TelephonyDiagnosticsResult {
+  provider: 'plivo';
   configured: boolean;
   reachable: boolean;
-  workingSubdomain: string | null;
-  testedSubdomains: string[];
+  apiHost: string | null;
   callerId: string;
   appId: string;
   httpStatus: number;

@@ -138,7 +138,7 @@ export function buildDefaultWorkspaceSettings(env?: {
   callingWindowStartIst?: string;
   callingWindowEndIst?: string;
   enforceCallingWindow?: string;
-  exotelRatePerMinInr?: string;
+  telephonyRatePerMinInr?: string;
   geminiCostPerMinInr?: string;
   humanHourlyCostInr?: string;
 }): WorkspaceSettings {
@@ -160,7 +160,7 @@ export function buildDefaultWorkspaceSettings(env?: {
     ),
     callingWindowEndIst: normalizeHhMm(env?.callingWindowEndIst, DEFAULT_CALLING_WINDOW_END_IST),
     enforceCallingWindow,
-    exotelRatePerMinInr: parseRate(env?.exotelRatePerMinInr, 1.2, 0, 500),
+    telephonyRatePerMinInr: parseRate(env?.telephonyRatePerMinInr, 1.2, 0, 500),
     geminiCostPerMinInr: parseRate(env?.geminiCostPerMinInr, 0.5, 0, 500),
     humanHourlyCostInr: parseRate(env?.humanHourlyCostInr, 150, 0, 50000),
     updatedAt: new Date().toISOString(),

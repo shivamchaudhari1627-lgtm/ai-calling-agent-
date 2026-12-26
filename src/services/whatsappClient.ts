@@ -4,13 +4,13 @@
  * Supports:
  * 1. Meta WhatsApp Business Cloud API (`WHATSAPP_ACCESS_TOKEN` + `WHATSAPP_PHONE_NUMBER_ID`)
  * 2. Twilio WhatsApp Business API (`TWILIO_ACCOUNT_SID` + `TWILIO_AUTH_TOKEN` + `TWILIO_WHATSAPP_FROM`)
- * 3. Custom Provider / Exotel WhatsApp Webhook (`WHATSAPP_WEBHOOK_URL` + optional `WHATSAPP_WEBHOOK_TOKEN`)
+ * 3. Custom Provider / Webhook (`WHATSAPP_WEBHOOK_URL` + optional `WHATSAPP_WEBHOOK_TOKEN`)
  *
  * Security: All credentials reside strictly in server-side `process.env` and are never returned to clients.
  * Custom webhooks are checked against loopback/private/link-local SSRF targets before dispatching.
  */
 
-import { cleanEnvValue } from '../utils/exotelAudio.ts';
+import { cleanEnvValue } from '../utils/telephonyAudio.ts';
 import { computeExponentialJitterDelayMs } from '../utils/gemmaVoicePipeline.ts';
 import {
   formatWhatsAppE164,
@@ -326,7 +326,7 @@ export async function sendWhatsAppMessage(
     };
   }
 
-  // 3. Custom WhatsApp Provider / Exotel Webhook
+  // 3. Custom WhatsApp Provider Webhook
   const webhookUrl = cleanEnvValue(process.env.WHATSAPP_WEBHOOK_URL);
   const webhookValidation = validateSafeExternalWebhookUrl(webhookUrl);
   if (!webhookValidation.valid) {

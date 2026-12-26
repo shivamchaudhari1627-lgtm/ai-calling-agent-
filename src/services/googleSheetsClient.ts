@@ -22,7 +22,7 @@ import type {
   EmailSheetSyncInfo,
   EmailStatusResponse,
   EmailTriggerSource,
-  ExotelDiagnosticsResult,
+  TelephonyDiagnosticsResult,
   InboundUseCaseMode,
   InterestedSheetSyncResult,
   SheetSyncResult,
@@ -410,13 +410,16 @@ export async function updateSheetCallStatus(
 
 export async function fetchServerCapabilities(): Promise<{
   geminiConfigured: boolean;
-  exotel: {
+  telephony: {
+    provider: 'plivo';
     configured: boolean;
     appId: string;
     callerId: string;
-    subdomain: string;
-    voicebotWsUrl: string;
-    dynamicVoicebotUrl?: string;
+    apiHost: string;
+    streamWsUrl: string;
+    answerUrl?: string;
+    webhookUrl?: string;
+    sampleRate: number;
     wsSecretConfigured?: boolean;
     inboundEnabled?: boolean;
   };
@@ -472,19 +475,19 @@ export async function pollServerCallStatus(callSid: string): Promise<{
   return res.json().catch(() => null);
 }
 
-export async function verifyExotelConnection(): Promise<ExotelDiagnosticsResult> {
+export async function verifyTelephonyConnection(): Promise<TelephonyDiagnosticsResult> {
   const token = await getIdentityBearerToken();
   if (!token) {
-    throw new Error('Sign in with Google first to test your Exotel connection.');
+    throw new Error('Sign in with Google first to test your Plivo connection.');
   }
-  const res = await fetch('/api/exotel/diagnostics', {
+  const res = await fetch('/api/telephony/diagnostics', {
     headers: { Authorization: `Bearer ${token}` },
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data?.error || `Exotel check failed (HTTP ${res.status})`);
+    throw new Error(data?.error || `Plivo check failed (HTTP ${res.status})`);
   }
-  return data as ExotelDiagnosticsResult;
+  return data as TelephonyDiagnosticsResult;
 }
 
 export async function syncInterestedCustomersSheet(

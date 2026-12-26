@@ -328,21 +328,21 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div className="space-y-1.5">
                   <label
-                    htmlFor="ws-exotel-rate"
+                    htmlFor="ws-telephony-rate"
                     className="block text-xs font-medium text-[#3A3A3C] dark:text-[#C7C7CC]"
                   >
-                    Exotel (₹ / min)
+                    Plivo (₹ / min)
                   </label>
                   <input
-                    id="ws-exotel-rate"
+                    id="ws-telephony-rate"
                     type="number"
                     min={0}
                     step="0.05"
-                    value={localWs.exotelRatePerMinInr}
+                    value={localWs.telephonyRatePerMinInr}
                     onChange={(e) =>
                       setLocalWs((prev) => ({
                         ...prev,
-                        exotelRatePerMinInr: Math.max(0, Number(e.target.value) || 0),
+                        telephonyRatePerMinInr: Math.max(0, Number(e.target.value) || 0),
                       }))
                     }
                     className="vd-input w-full font-mono text-xs"
@@ -472,15 +472,15 @@ export const SheetSettingsView: React.FC<SheetSettingsViewProps> = ({
                 </dd>
               </div>
               <div className="flex items-center justify-between gap-4">
-                <dt className="text-[#8A8A8E]">Exotel Telephony Secrets</dt>
+                <dt className="text-[#8A8A8E]">Plivo Telephony Credentials</dt>
                 <dd
                   className={
-                    capabilities?.exotel.configured
+                    capabilities?.telephony.configured
                       ? 'font-medium text-emerald-600 dark:text-emerald-400'
                       : 'font-medium text-red-600 dark:text-red-400'
                   }
                 >
-                  {capabilities?.exotel.configured ? 'Ready' : 'Configure in Secrets'}
+                  {capabilities?.telephony.configured ? 'Ready' : 'Configure in .env'}
                 </dd>
               </div>
               <div className="flex items-center justify-between gap-4">

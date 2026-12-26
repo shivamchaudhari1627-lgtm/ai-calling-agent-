@@ -23,7 +23,7 @@ export interface OutboundAuthRequest {
   defaultQueueOrder?: BulkQueueOrder;
   groupLabel?: string;
   includePreviouslyCalled?: boolean;
-  exotelConfigured: boolean;
+  telephonyConfigured: boolean;
   geminiConfigured: boolean;
   customers: SheetCustomer[];
   callHistory?: CallHistoryEntry[];
@@ -57,7 +57,7 @@ export const CallAuthModal: React.FC<CallAuthModalProps> = ({ request, onClose }
       setChannel('phone');
       setBulkMode(request.defaultBulkMode ?? 'simultaneous');
       setQueueOrder(request.defaultQueueOrder ?? 'smart');
-    } else if (request.defaultChannel === 'phone' && !request.exotelConfigured && request.geminiConfigured) {
+    } else if (request.defaultChannel === 'phone' && !request.telephonyConfigured && request.geminiConfigured) {
       setChannel('voice-demo');
     } else {
       setChannel(request.defaultChannel);
@@ -170,7 +170,7 @@ export const CallAuthModal: React.FC<CallAuthModalProps> = ({ request, onClose }
             <div className="grid grid-cols-2 gap-1.5 rounded-full bg-[#FAF9F7] dark:bg-[#1D1D20] p-1 border border-black/6 dark:border-white/8">
               <button
                 type="button"
-                disabled={!request.exotelConfigured || submitting}
+                disabled={!request.telephonyConfigured || submitting}
                 onClick={() => setChannel('phone')}
                 className={`inline-flex items-center justify-center gap-1.5 rounded-full px-3 py-2 text-xs font-medium transition-colors disabled:opacity-45 ${
                   channel === 'phone'
@@ -179,7 +179,7 @@ export const CallAuthModal: React.FC<CallAuthModalProps> = ({ request, onClose }
                 }`}
               >
                 <PhoneOutgoing className="h-3.5 w-3.5" />
-                Phone Call (Exotel)
+                Phone Call (Plivo)
               </button>
               <button
                 type="button"

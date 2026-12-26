@@ -165,7 +165,7 @@ test('reconcileCustomerCallingStatus heals stale sheet Calling rows when no live
   });
 });
 
-test('isActiveCallRecordStale expires abandoned voice demos and stuck Exotel calls', () => {
+test('isActiveCallRecordStale expires abandoned voice demos and stuck telephony calls', () => {
   const now = 1_700_000_000_000;
   // Fresh unattached voice demo (30s old) is still active
   assert.equal(
@@ -198,17 +198,17 @@ test('isActiveCallRecordStale expires abandoned voice demos and stuck Exotel cal
     ),
     true
   );
-  // Exotel call >6m old is stale; fresh Exotel call (45s old) is active
+  // Telephony call >6m old is stale; fresh call (45s old) is active
   assert.equal(
     isActiveCallRecordStale(
-      { terminal: false, subdomain: 'api.exotel.com', streamConnected: false, startedAtMs: now - 45_000 },
+      { terminal: false, subdomain: 'api.plivo.com', streamConnected: false, startedAtMs: now - 45_000 },
       now
     ),
     false
   );
   assert.equal(
     isActiveCallRecordStale(
-      { terminal: false, subdomain: 'api.exotel.com', streamConnected: false, startedAtMs: now - 7 * 60_000 },
+      { terminal: false, subdomain: 'api.plivo.com', streamConnected: false, startedAtMs: now - 7 * 60_000 },
       now
     ),
     true

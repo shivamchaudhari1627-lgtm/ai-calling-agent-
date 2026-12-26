@@ -74,7 +74,7 @@ describe('inboundBookings', () => {
     assert.equal(sanitizeInboundBookingPayload({}), null);
   });
 
-  it('formats callable Indian ExoPhone numbers cleanly', () => {
+  it('formats callable Indian Plivo phone numbers cleanly', () => {
     const std = formatCallableIndianNumber('09513886363');
     assert.equal(std.display, '095138 86363');
     assert.equal(std.telHref, 'tel:+919513886363');

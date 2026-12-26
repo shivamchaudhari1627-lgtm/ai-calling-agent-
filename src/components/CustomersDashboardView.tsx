@@ -266,7 +266,7 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
   );
 
   const isSheetConnected = Boolean(connectedSheetTitle);
-  const canDialExotel = Boolean(capabilities?.exotel.configured);
+  const canDialTelephony = Boolean(capabilities?.telephony.configured);
 
   const handleTriggerGroupCall = (group: CallGroupTarget) => {
     const targets = groupTargets[group];
@@ -309,7 +309,7 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
                 type="button"
                 data-testid="btn-header-call-all"
                 onClick={() => handleTriggerGroupCall('everyone')}
-                disabled={groupTargets.everyone.length === 0 || !canDialExotel}
+                disabled={groupTargets.everyone.length === 0 || !canDialTelephony}
                 className="vd-btn-primary h-11 px-5 text-xs"
               >
                 <PhoneOutgoing className="h-3.5 w-3.5" />
@@ -460,9 +460,9 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
               >
                 {agentConfig.inboundEnabled ? 'Active' : 'Paused'}
               </span>
-              {capabilities?.exotel.callerId && (
+              {capabilities?.telephony.callerId && (
                 <span className="font-mono text-xs text-[#0B0B0C] dark:text-[#F5F5F7] tabular-nums">
-                  {capabilities.exotel.callerId}
+                  {capabilities.telephony.callerId}
                 </span>
               )}
               <span className="text-xs text-[#8A8A8E] tabular-nums">
@@ -533,7 +533,7 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
             </div>
           ) : (
             <p className="text-xs text-[#8A8A8E]">
-              Customers dialing {capabilities?.exotel.callerId || 'your ExoPhone'} can book reservations or buy items directly via VaaniDial, saved on the server and synced to the Bookings sheet tab.
+              Customers dialing {capabilities?.telephony.callerId || 'your Plivo number'} can book reservations or buy items directly via VaaniDial, saved on the server and synced to the Bookings sheet tab.
             </p>
           )}
         </section>
@@ -578,7 +578,7 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
                 type="button"
                 data-testid="btn-call-everyone"
                 onClick={() => handleTriggerGroupCall('everyone')}
-                disabled={!isSheetConnected || groupTargets.everyone.length === 0 || !canDialExotel}
+                disabled={!isSheetConnected || groupTargets.everyone.length === 0 || !canDialTelephony}
                 className="vd-btn-primary h-11 px-5 text-xs"
               >
                 <PhoneOutgoing className="h-3.5 w-3.5" />
@@ -589,7 +589,7 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
                 type="button"
                 data-testid="btn-call-men"
                 onClick={() => handleTriggerGroupCall('men')}
-                disabled={!isSheetConnected || groupTargets.men.length === 0 || !canDialExotel}
+                disabled={!isSheetConnected || groupTargets.men.length === 0 || !canDialTelephony}
                 className="vd-btn-secondary h-11 px-4 text-xs"
               >
                 <PhoneCall className="h-3.5 w-3.5 text-[#8A8A8E]" />
@@ -600,7 +600,7 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
                 type="button"
                 data-testid="btn-call-women"
                 onClick={() => handleTriggerGroupCall('women')}
-                disabled={!isSheetConnected || groupTargets.women.length === 0 || !canDialExotel}
+                disabled={!isSheetConnected || groupTargets.women.length === 0 || !canDialTelephony}
                 className="vd-btn-secondary h-11 px-4 text-xs"
               >
                 <PhoneCall className="h-3.5 w-3.5 text-[#8A8A8E]" />
@@ -639,8 +639,8 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
         <p className="text-xs text-[#8A8A8E]">
           {!isSheetConnected
             ? 'Connect your Google Sheet below to automatically classify members and call Everyone, All Men, or All Women / Girls in one click.'
-            : !canDialExotel
-              ? 'Configure Exotel telephony credentials to enable live one-click phone calling.'
+            : !canDialTelephony
+              ? 'Configure Plivo telephony credentials to enable live one-click phone calling.'
               : 'Members are automatically identified from your Gender column, salutations (Mr./Mrs./Ms.), and names. Invalid numbers and DND-blocked rows are skipped automatically.'}
         </p>
       </section>
@@ -999,7 +999,7 @@ export const CustomersDashboardView: React.FC<CustomersDashboardViewProps> = ({
                     customer.phoneValid &&
                     !isDndBlocked &&
                     !isCalling &&
-                    canDialExotel;
+                    canDialTelephony;
                   const canVoiceDemo =
                     !bulkRunning &&
                     customer.phoneValid &&

@@ -52,24 +52,21 @@ import {
 import { validateDemoRequestPayload } from './src/utils/demoRequest.ts';
 import { computeExponentialJitterDelayMs } from './src/utils/gemmaVoicePipeline.ts';
 import {
-  buildExotelFlowUrl,
   cleanEnvValue,
-  detectExotelCallMode,
-  ExotelPcmChunker,
-  explainExotelError,
-  extractExotelStartMetadata,
-  formatExotelDialNumber,
-  getExotelAuthCandidates,
-  getExotelCandidateSubdomains,
-  inspectExotelCredentialFormat,
-  isExotelVoicebotPath,
-  parseExotelCustomField,
+  detectCallMode,
+  formatE164Phone,
+  parseCustomField,
+  PcmStreamChunker,
   redactWsSecret,
   resamplePcm16,
-  resolveDynamicVoicebotWsUrl,
-  sanitizeExotelCustomFieldValue,
-  sanitizeExotelSubdomain,
-} from './src/utils/exotelAudio.ts';
+  resolveDynamicStreamWsUrl,
+  sanitizeCustomFieldValue,
+  type TelephonySampleRate,
+} from './src/utils/telephonyAudio.ts';
+import {
+  getTelephonyProvider,
+  serializePlivoExtraHeaders,
+} from './src/services/telephony/index.ts';
 import {
   buildCallTerminationInstruction,
   buildInactivityClosingInstruction,
@@ -218,26 +215,15 @@ const isProduction = process.env.NODE_ENV === 'production';
 
 // All LLM & Voice (STT -> Gemma 4 -> TTS) operations run through src/services/gemmaClient.ts
 
-const DEFAULT_EXOTEL_APP_ID = '1420128';
-const DEFAULT_EXOTEL_CALLER_ID = '09513886363';
-
-const TERMINAL_EXOTEL_STATUSES = new Set([
-  'completed',
-  'no-answer',
-  'busy',
-  'failed',
-  'canceled',
-  'cancelled',
-]);
+const telephonyProvider = getTelephonyProvider();
 
 const MAX_CALL_RECORDS = 500;
 const TOKEN_CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_TOKEN_CACHE_ENTRIES = 200;
 
 const CALL_INACTIVITY_TIMEOUT_MS = parseInactivityTimeoutMs({
-  timeoutMsRaw: process.env.CALL_INACTIVITY_TIMEOUT_MS || process.env.EXOTEL_INACTIVITY_TIMEOUT_MS,
-  timeoutSecondsRaw:
-    process.env.CALL_INACTIVITY_TIMEOUT_SECONDS || process.env.EXOTEL_INACTIVITY_TIMEOUT_SECONDS,
+  timeoutMsRaw: process.env.CALL_INACTIVITY_TIMEOUT_MS,
+  timeoutSecondsRaw: process.env.CALL_INACTIVITY_TIMEOUT_SECONDS,
 });
 
 const MAX_CALL_DURATION_SECONDS = parsePositiveIntEnv(
@@ -338,7 +324,7 @@ interface InternalCallRecord extends CallHistoryEntry {
   extraFields?: Record<string, string>;
   subdomain: string;
   callDirection: CallDirection;
-  exotelAuthHeader?: string;
+  telephonyAuthHeader?: string;
   googleAccessToken?: string;
   systemPrompt: string;
   inboundGreeting?: string;
@@ -346,7 +332,7 @@ interface InternalCallRecord extends CallHistoryEntry {
   streamConnected: boolean;
   streamActive?: boolean;
   startedAtMs: number;
-  lastPolledExotelAt: number;
+  lastPolledTelephonyAt: number;
   interestedSheetSynced: boolean;
   interestAnalysis: CallInterestAnalysis | null;
   leadScoring?: LeadScoringResult | null;
@@ -447,7 +433,7 @@ function getDefaultEnvWorkspaceSettings(): WorkspaceSettings {
   return buildDefaultWorkspaceSettings({
     callingWindowStartIst: process.env.CALLING_WINDOW_START_IST,
     callingWindowEndIst: process.env.CALLING_WINDOW_END_IST,
-    exotelRatePerMinInr: process.env.EXOTEL_RATE_PER_MIN_INR,
+    telephonyRatePerMinInr: process.env.TELEPHONY_RATE_PER_MIN_INR,
     geminiCostPerMinInr: process.env.GEMINI_COST_PER_MIN_INR,
     humanHourlyCostInr: process.env.HUMAN_CALL_COST_PER_HOUR_INR,
   });
@@ -477,7 +463,7 @@ function normalizeWorkspaceSettingsInput(
       typeof raw?.enforceCallingWindow === 'boolean'
         ? raw.enforceCallingWindow
         : defaults.enforceCallingWindow,
-    exotelRatePerMinInr: parseRate(raw?.exotelRatePerMinInr, defaults.exotelRatePerMinInr, 500),
+    telephonyRatePerMinInr: parseRate(raw?.telephonyRatePerMinInr, defaults.telephonyRatePerMinInr, 500),
     geminiCostPerMinInr: parseRate(raw?.geminiCostPerMinInr, defaults.geminiCostPerMinInr, 500),
     humanHourlyCostInr: parseRate(raw?.humanHourlyCostInr, defaults.humanHourlyCostInr, 50000),
     updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
@@ -1588,20 +1574,20 @@ function formatIstClock(date: Date = new Date()): string {
   }).format(date);
 }
 
-function getExotelAppId(): string {
-  return cleanEnvValue(process.env.EXOTEL_APP_ID) || DEFAULT_EXOTEL_APP_ID;
+function getTelephonyAppId(): string {
+  return telephonyProvider.getAppId();
 }
 
-function getExotelCallerId(): string {
-  return cleanEnvValue(process.env.EXOTEL_CALLER_ID) || DEFAULT_EXOTEL_CALLER_ID;
+function getTelephonyCallerId(): string {
+  return telephonyProvider.getCallerId();
 }
 
-function getExotelSid(): string {
-  return cleanEnvValue(process.env.EXOTEL_SID);
+function getTelephonyAccountId(): string {
+  return telephonyProvider.getAccountId();
 }
 
-function getExotelWsSecret(): string {
-  return cleanEnvValue(process.env.EXOTEL_WS_SECRET);
+function getTelephonyWsSecret(): string {
+  return telephonyProvider.getWsSecret();
 }
 
 function getPublicHostFromRequest(req?: express.Request | http.IncomingMessage): string {
@@ -1609,17 +1595,18 @@ function getPublicHostFromRequest(req?: express.Request | http.IncomingMessage):
   return String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
 }
 
-function getVoicebotWsUrl(req?: express.Request | http.IncomingMessage): string {
-  return resolveDynamicVoicebotWsUrl({
-    configuredWsUrl: process.env.EXOTEL_VOICEBOT_WS_URL,
+function getTelephonyStreamWsUrl(req?: express.Request | http.IncomingMessage): string {
+  return resolveDynamicStreamWsUrl({
+    configuredWsUrl: process.env.PLIVO_STREAM_WS_URL || process.env.TELEPHONY_STREAM_WS_URL,
     requestHost: getPublicHostFromRequest(req),
     appUrl: process.env.RENDER_EXTERNAL_URL || process.env.APP_URL,
-    wsSecret: getExotelWsSecret(),
+    wsSecret: getTelephonyWsSecret(),
+    defaultPath: '/ws/telephony-stream',
   });
 }
 
 function getPublicHttpOrigin(req?: express.Request): string {
-  const wsUrl = getVoicebotWsUrl(req);
+  const wsUrl = getTelephonyStreamWsUrl(req);
   if (!wsUrl) return '';
   try {
     const u = new URL(wsUrl);
@@ -1630,96 +1617,13 @@ function getPublicHttpOrigin(req?: express.Request): string {
   }
 }
 
-function getExotelConfigStatus(includeDetails: boolean = false, req?: express.Request) {
-  const configured = Boolean(
-    cleanEnvValue(process.env.EXOTEL_API_KEY) &&
-      cleanEnvValue(process.env.EXOTEL_API_TOKEN) &&
-      getExotelSid() &&
-      getExotelCallerId() &&
-      getExotelAppId()
-  );
-  if (!includeDetails) {
-    return {
-      configured,
-      appId: '',
-      callerId: '',
-      subdomain: '',
-      voicebotWsUrl: '',
-      dynamicVoicebotUrl: '',
-      wsSecretConfigured: Boolean(getExotelWsSecret()),
-      inboundEnabled: inboundAgentConfig.inboundEnabled,
-    };
-  }
-  const publicOrigin = getPublicHttpOrigin(req);
-  return {
-    configured,
-    appId: getExotelAppId(),
-    callerId: getExotelCallerId(),
-    subdomain: sanitizeExotelSubdomain(cleanEnvValue(process.env.EXOTEL_SUBDOMAIN)) || 'auto',
-    voicebotWsUrl: getVoicebotWsUrl(req),
-    dynamicVoicebotUrl: publicOrigin ? `${publicOrigin}/api/exotel/voicebot-url` : '',
-    wsSecretConfigured: Boolean(getExotelWsSecret()),
+function getTelephonyConfigStatus(includeDetails: boolean = false, req?: express.Request) {
+  return telephonyProvider.getConfigStatus({
+    includeDetails,
     inboundEnabled: inboundAgentConfig.inboundEnabled,
-  };
-}
-
-async function verifyExotelCallSidWithApi(callSid: string): Promise<{
-  valid: boolean;
-  from?: string;
-  to?: string;
-  customField?: string;
-  subdomain?: string;
-}> {
-  if (!callSid) return { valid: false };
-  const sid = getExotelSid();
-  const authCandidates = getExotelAuthHeaders();
-  if (!sid || authCandidates.length === 0) return { valid: false };
-  const subdomains = getExotelCandidateSubdomains(cleanEnvValue(process.env.EXOTEL_SUBDOMAIN));
-  for (const subdomain of subdomains) {
-    for (const auth of authCandidates) {
-      try {
-        const res = await fetch(
-          `https://${subdomain}/v1/Accounts/${encodeURIComponent(sid)}/Calls/${encodeURIComponent(
-            callSid
-          )}.json`,
-          { headers: { Authorization: `Basic ${auth.header}` } }
-        );
-        if (res.ok) {
-          const body = (await res.json().catch(() => ({}))) as {
-            Call?: { From?: string; To?: string; CustomField?: string };
-          };
-          return {
-            valid: true,
-            from: body?.Call?.From,
-            to: body?.Call?.To,
-            customField: body?.Call?.CustomField,
-            subdomain,
-          };
-        }
-        if (res.status !== 401) break;
-      } catch {
-        break;
-      }
-    }
-  }
-  return { valid: false };
-}
-
-function getExotelAuthHeaders(): Array<{ mode: 'key_token' | 'sid_token' | 'token_key'; header: string }> {
-  return getExotelAuthCandidates({
-    apiKey: process.env.EXOTEL_API_KEY,
-    apiToken: process.env.EXOTEL_API_TOKEN,
-    sid: process.env.EXOTEL_SID,
+    streamWsUrl: includeDetails ? getTelephonyStreamWsUrl(req) : '',
+    publicOrigin: includeDetails ? getPublicHttpOrigin(req) : '',
   });
-}
-
-function mapExotelStatusToCallStatus(rawExotelStatus: string): CallStatus {
-  const s = (rawExotelStatus || '').trim().toLowerCase();
-  if (s === 'completed') return 'Completed';
-  if (s === 'no-answer' || s === 'no_answer') return 'No Answer';
-  if (s === 'busy') return 'Busy';
-  if (s === 'failed' || s === 'canceled' || s === 'cancelled') return 'Failed';
-  return 'Calling';
 }
 
 function extractBearerToken(req: express.Request): string | null {
@@ -1852,7 +1756,7 @@ async function syncLiveGoogleSheet(
   const parsed = parseSheetValuesToCustomers(data.values ?? []);
 
   // Reconcile live server call state against Google Sheet statuses:
-  // - Expire stale active calls and poll Exotel for calls older than 60s
+  // - Expire stale active calls and poll telephony provider for calls older than 60s
   // - Overlay "Calling" ONLY for genuinely active non-stale calls
   // - Auto-heal stale "Calling" cells in the Google Sheet back to "Pending" when no call is active
   const nowMs = Date.now();
@@ -1874,7 +1778,7 @@ async function syncLiveGoogleSheet(
           rec.subdomain !== 'voice-demo' &&
           nowMs - rec.startedAtMs > 60_000
         ) {
-          await pollExotelCallStatus(rec);
+          await pollTelephonyCallStatus(rec);
         }
         if (isActiveCallRecordStale(rec, nowMs)) {
           activeCallBySheetRow.delete(key);
@@ -3029,7 +2933,7 @@ async function fetchBookingsSheetSync(params: {
   }
 
   const allServerBookings = Array.from(inboundBookingsById.values()).filter(
-    (b) => !params.ownerSub || !b.ownerSub || b.ownerSub === 'inbound-exotel' || b.ownerSub === params.ownerSub
+    (b) => !params.ownerSub || !b.ownerSub || b.ownerSub === 'inbound-telephony' || b.ownerSub === params.ownerSub
   );
   const unsyncedForSheet = allServerBookings.filter(
     (b) => !b.syncedSpreadsheetIds.includes(spreadsheetId)
@@ -4237,49 +4141,32 @@ async function finalizeCallRecord(rec: InternalCallRecord, finalStatus?: CallSta
   await run;
 }
 
-async function pollExotelCallStatus(rec: InternalCallRecord): Promise<void> {
+async function pollTelephonyCallStatus(rec: InternalCallRecord): Promise<void> {
   if (rec.finalizingPromise) {
     await rec.finalizingPromise;
     return;
   }
   if (rec.terminal || rec.subdomain === 'voice-demo') return;
   const now = Date.now();
-  if (now - rec.lastPolledExotelAt < 3000) return;
-  rec.lastPolledExotelAt = now;
-
-  const sid = getExotelSid();
-  const authHeader = rec.exotelAuthHeader || getExotelAuthHeaders()[0]?.header;
-  if (!sid || !authHeader) return;
+  if (now - rec.lastPolledTelephonyAt < 3000) return;
+  rec.lastPolledTelephonyAt = now;
 
   try {
-    const endpoint = `https://${rec.subdomain}/v1/Accounts/${encodeURIComponent(
-      sid
-    )}/Calls/${encodeURIComponent(rec.callSid)}.json`;
-    const res = await fetch(endpoint, {
-      method: 'GET',
-      headers: { Authorization: `Basic ${authHeader}` },
-    });
-    if (!res.ok) return;
-
-    const body = await res.json().catch(() => ({}));
-    const rawStatus = String(body?.Call?.Status || '').toLowerCase();
-    const rawDuration = Number(body?.Call?.Duration || body?.Call?.ConversationDuration || 0);
-    if (Number.isFinite(rawDuration) && rawDuration > 0) {
-      rec.durationSeconds = Math.round(rawDuration);
+    const result = await telephonyProvider.fetchCallStatus(rec.callSid, rec.telephonyAuthHeader);
+    if (!result.found) return;
+    if (result.durationSeconds && result.durationSeconds > 0) {
+      rec.durationSeconds = result.durationSeconds;
     }
+    if (!result.rawStatus || !result.mappedStatus) return;
 
-    if (!rawStatus) return;
-
-    const mapped = mapExotelStatusToCallStatus(rawStatus);
-    rec.status = mapped;
-
-    if (TERMINAL_EXOTEL_STATUSES.has(rawStatus)) {
-      // If the Exotel Voicebot media stream is still closing/flushing final transcript turns,
+    rec.status = result.mappedStatus;
+    if (result.isTerminal) {
+      // If the telephony media stream is still closing/flushing final transcript turns,
       // avoid finalizing prematurely unless the call has exceeded 3.5 minutes.
       if (rec.streamActive && Date.now() - rec.startedAtMs < 210_000) {
         return;
       }
-      await finalizeCallRecord(rec, mapped);
+      await finalizeCallRecord(rec, result.mappedStatus);
     }
   } catch {
     // non-fatal poll failure
@@ -4545,9 +4432,9 @@ async function processQueuedEmailFollowUps(): Promise<void> {
 
 async function startServer() {
   await hydrateStoresFromFirestore();
-  if (!getExotelWsSecret()) {
+  if (!getTelephonyWsSecret()) {
     console.warn(
-      '⚠️ [SECURITY WARNING] EXOTEL_WS_SECRET is not set! Exotel Voicebot WebSocket connections (/exotel/media-stream, /ws/exotel-voicebot, /exotel/voicebot) will be rejected with HTTP 401 until configured.'
+      '⚠️ [SECURITY WARNING] PLIVO_WS_SECRET is not set! Plivo Media Stream WebSocket connections (/ws/telephony-stream) will be rejected with HTTP 401 until configured.'
     );
   }
   if (ALLOWED_EMAILS_SET.size === 0) {
@@ -4585,7 +4472,7 @@ async function startServer() {
 
   // In-memory rate limiter for all /api/* routes (60 req/min per user/IP; webhook uses higher IP cap)
   app.use('/api', (req, res, next) => {
-    if (req.path === '/exotel/webhook') {
+    if (req.path === '/telephony/webhook' || req.path === '/telephony/answer') {
       const hookRes = apiRateLimiter.consume(`webhook:${req.ip || 'unknown'}`, 300, 60_000);
       if (!hookRes.allowed) {
         res.setHeader('Retry-After', String(hookRes.retryAfterSeconds));
@@ -4637,7 +4524,7 @@ async function startServer() {
       },
       autoDisconnect: true,
       inactivityTimeoutMs: CALL_INACTIVITY_TIMEOUT_MS,
-      exotel: getExotelConfigStatus(Boolean(verifiedUser), req),
+      telephony: getTelephonyConfigStatus(Boolean(verifiedUser), req),
       whatsapp: waGateway,
       email: getEmailGatewayStatus(),
       timestamp: new Date().toISOString(),
@@ -4688,249 +4575,29 @@ async function startServer() {
     });
   });
 
-  // Read-only authenticated Exotel connectivity & cluster verification (never exposes secrets)
-  app.get('/api/exotel/diagnostics', async (req, res) => {
+  // Read-only authenticated Plivo connectivity & account verification (never exposes secrets)
+  app.get('/api/telephony/diagnostics', async (req, res) => {
     const auth = await requireAuthorizedUser(
       req,
       res,
-      'Google sign-in is required to verify Exotel connectivity.'
+      'Google sign-in is required to verify Plivo connectivity.'
     );
     if (!auth) return;
 
-    const exotelCfg = getExotelConfigStatus(true);
-    const checkedAt = new Date().toISOString();
-    if (!exotelCfg.configured) {
-      res.json({
-        configured: false,
-        reachable: false,
-        workingSubdomain: null,
-        testedSubdomains: [],
-        callerId: exotelCfg.callerId,
-        appId: exotelCfg.appId,
-        httpStatus: 503,
-        message:
-          'Exotel credentials (EXOTEL_API_KEY, EXOTEL_API_TOKEN, EXOTEL_SID, EXOTEL_CALLER_ID, EXOTEL_APP_ID) are missing in server Secrets.',
-        checkedAt,
-      });
-      return;
-    }
+    const recentEventsSummary =
+      recentVoicebotEvents.length > 0
+        ? `Last stream events: ${recentVoicebotEvents
+            .slice(0, 3)
+            .map((e) => `[${e.at}] ${e.event}: ${e.detail}`)
+            .join(' | ')}.`
+        : '';
 
-    const sid = getExotelSid();
-    const candidates = getExotelCandidateSubdomains(cleanEnvValue(process.env.EXOTEL_SUBDOMAIN));
-    const authCandidates = getExotelAuthHeaders();
-    const formatWarnings = inspectExotelCredentialFormat({
-      apiKey: process.env.EXOTEL_API_KEY,
-      apiToken: process.env.EXOTEL_API_TOKEN,
-      sid: process.env.EXOTEL_SID,
+    const result = await telephonyProvider.runDiagnostics({
+      publicOrigin: getPublicHttpOrigin(req),
+      streamWsUrl: getTelephonyStreamWsUrl(req),
+      recentEventsSummary,
     });
-    const testedSubdomains: string[] = [];
-    let lastStatus = 502;
-    let lastMessage = 'Unable to reach Exotel API.';
-
-    for (const subdomain of candidates) {
-      testedSubdomains.push(subdomain);
-      for (const authCandidate of authCandidates) {
-        try {
-          const probeUrl = `https://${subdomain}/v1/Accounts/${encodeURIComponent(
-            sid
-          )}/Calls.json?PageSize=1`;
-          const probeRes = await fetch(probeUrl, {
-            method: 'GET',
-            headers: { Authorization: `Basic ${authCandidate.header}` },
-          });
-          const rawText = await probeRes.text();
-          let parsed: Record<string, any> = {};
-          try {
-            parsed = JSON.parse(rawText);
-          } catch {
-            parsed = {};
-          }
-
-          if (probeRes.ok) {
-            let accountType = '';
-            let kycStatus = '';
-            let balanceText = '';
-            let verifiedDevices = -1;
-            let totalDevices = 0;
-
-            try {
-              const accRes = await fetch(
-                `https://${subdomain}/v1/Accounts/${encodeURIComponent(sid)}.json`,
-                { headers: { Authorization: `Basic ${authCandidate.header}` } }
-              );
-              if (accRes.ok) {
-                const accBody = (await accRes.json().catch(() => ({}))) as {
-                  Account?: { Type?: string; KycStatus?: string };
-                };
-                accountType = String(accBody?.Account?.Type || '');
-                kycStatus = String(accBody?.Account?.KycStatus || '');
-              }
-            } catch {
-              // non-fatal
-            }
-
-            try {
-              const balRes = await fetch(
-                `https://${subdomain}/v1/Accounts/${encodeURIComponent(sid)}/Balance.json`,
-                { headers: { Authorization: `Basic ${authCandidate.header}` } }
-              );
-              if (balRes.ok) {
-                const balBody = (await balRes.json().catch(() => ({}))) as {
-                  Balance?: { Amount?: number };
-                };
-                if (typeof balBody?.Balance?.Amount === 'number') {
-                  balanceText = `₹${balBody.Balance.Amount}`;
-                }
-              }
-            } catch {
-              // non-fatal
-            }
-
-            try {
-              const ccmHost = subdomain.includes('.in.exotel.com')
-                ? 'ccm-api.in.exotel.com'
-                : 'ccm-api.exotel.com';
-              const usersRes = await fetch(
-                `https://${ccmHost}/v2/accounts/${encodeURIComponent(sid)}/users?fields=devices`,
-                { headers: { Authorization: `Basic ${authCandidate.header}` } }
-              );
-              if (usersRes.ok) {
-                const usersBody = (await usersRes.json().catch(() => ({}))) as {
-                  response?: Array<{
-                    data?: { devices?: Array<{ verified?: boolean }> };
-                  }>;
-                };
-                verifiedDevices = 0;
-                for (const item of usersBody?.response ?? []) {
-                  for (const dev of item?.data?.devices ?? []) {
-                    totalDevices += 1;
-                    if (dev?.verified) verifiedDevices += 1;
-                  }
-                }
-              }
-            } catch {
-              // non-fatal
-            }
-
-            const kycBlocked =
-              kycStatus !== '' &&
-              !['approved', 'completed', 'verified'].includes(kycStatus.toLowerCase());
-            const summaryParts = [
-              `Cluster: ${subdomain}`,
-              accountType ? `Account: ${accountType}` : '',
-              balanceText ? `Balance: ${balanceText}` : '',
-              kycStatus ? `KYC: ${kycStatus}` : '',
-              verifiedDevices >= 0
-                ? `Verified Co-worker phones: ${verifiedDevices}/${totalDevices}`
-                : '',
-            ].filter(Boolean);
-
-            if (kycBlocked && verifiedDevices === 0) {
-              res.json({
-                configured: true,
-                reachable: false,
-                workingSubdomain: subdomain,
-                testedSubdomains,
-                callerId: exotelCfg.callerId,
-                appId: exotelCfg.appId,
-                httpStatus: 403,
-                message: `Exotel credentials are valid (${summaryParts.join(' · ')}), but Exotel blocks outbound calls until KYC is completed or your phone is verified. Open my.exotel.com → Co-workers & groups, click UNVERIFIED, and give a missed call to +91-9513885656 (or 02249360005), or submit KYC Docs.`,
-                checkedAt,
-              });
-              return;
-            }
-
-            // Check whether this website's public origin is reachable by Exotel Voicebot (without login cookies)
-            let voicebotReachabilityNote = '';
-            const resolvedWsUrl = redactWsSecret(getVoicebotWsUrl(req));
-            const publicOrigin = getPublicHttpOrigin(req);
-            if (publicOrigin) {
-              try {
-                const pubRes = await fetch(`${publicOrigin}/api/health`, {
-                  method: 'GET',
-                  redirect: 'manual',
-                });
-                const loc = pubRes.headers.get('location') || '';
-                if (pubRes.status === 302 || pubRes.status === 401 || pubRes.status === 403 || loc.includes('cookie_check')) {
-                  voicebotReachabilityNote =
-                    ' Note: This URL is behind a login/cookie redirect, so Exotel Voicebot cannot open its WebSocket and will hang up after pickup. Use a public website URL and paste wss://<your-public-domain>/exotel/media-stream?secret=<EXOTEL_WS_SECRET> in Exotel App Bazaar (Voicebot Applet).';
-                }
-              } catch {
-                // non-fatal
-              }
-            }
-
-            const recentTraceSummary =
-              recentVoicebotEvents.length > 0
-                ? ` Last Voicebot stream events: ${recentVoicebotEvents
-                    .slice(0, 3)
-                    .map((e) => `[${e.at}] ${e.event}: ${e.detail}`)
-                    .join(' | ')}.`
-                : ` No Exotel Voicebot WebSocket connections received by this server yet — make sure Exotel App ID ${exotelCfg.appId} has a Voicebot Applet pointing to ${resolvedWsUrl || 'wss://<your-domain>/exotel/media-stream?secret=<EXOTEL_WS_SECRET>'} followed by a Hangup Applet in Next.`;
-
-            res.json({
-              configured: true,
-              reachable: true,
-              workingSubdomain: subdomain,
-              testedSubdomains,
-              callerId: exotelCfg.callerId,
-              appId: exotelCfg.appId,
-              httpStatus: probeRes.status,
-              message: `Exotel verified (${summaryParts.join(' · ')}). Ready to dial with Caller ID ${exotelCfg.callerId} and App ID ${exotelCfg.appId}.${voicebotReachabilityNote}${recentTraceSummary}`,
-              checkedAt,
-            });
-            return;
-          }
-
-          const rawMsg =
-            parsed?.RestException?.Message ||
-            parsed?.message ||
-            rawText.slice(0, 220) ||
-            `HTTP ${probeRes.status}`;
-          lastStatus = probeRes.status;
-          lastMessage = explainExotelError({
-            subdomain,
-            httpStatus: probeRes.status,
-            rawMessage: rawMsg,
-            callerId: exotelCfg.callerId,
-            appId: exotelCfg.appId,
-            formatWarnings,
-          });
-          if (probeRes.status !== 401) {
-            res.json({
-              configured: true,
-              reachable: false,
-              workingSubdomain: subdomain,
-              testedSubdomains,
-              callerId: exotelCfg.callerId,
-              appId: exotelCfg.appId,
-              httpStatus: lastStatus,
-              message: lastMessage,
-              checkedAt,
-            });
-            return;
-          }
-        } catch (err) {
-          lastStatus = 502;
-          lastMessage = `Exotel (${subdomain}) network error: ${
-            err instanceof Error ? err.message : 'Connection failed'
-          }`;
-          break;
-        }
-      }
-    }
-
-    res.json({
-      configured: true,
-      reachable: false,
-      workingSubdomain: null,
-      testedSubdomains,
-      callerId: exotelCfg.callerId,
-      appId: exotelCfg.appId,
-      httpStatus: lastStatus,
-      message: lastMessage,
-      checkedAt,
-    });
+    res.json(result);
   });
 
   // Sync live customer records directly from Google Sheets API (Single Source of Truth)
@@ -5093,7 +4760,7 @@ async function startServer() {
   });
 
   // Strict Outbound Call Endpoint:
-  // ALWAYS re-fetches & validates the customer against live Google Sheet data before calling Exotel.
+  // ALWAYS re-fetches & validates the customer against live Google Sheet data before calling Plivo.
   app.post('/api/calls/outbound', async (req, res) => {
     const auth = await requireAuthorizedUser(
       req,
@@ -5156,11 +4823,10 @@ async function startServer() {
       return;
     }
 
-    const exotelCfg = getExotelConfigStatus(true);
-    if (!exotelCfg.configured) {
+    if (!telephonyProvider.isConfigured()) {
       res.status(503).json({
         error:
-          'Indian telephony credentials (EXOTEL_API_KEY, EXOTEL_API_TOKEN, EXOTEL_SID, EXOTEL_CALLER_ID, EXOTEL_APP_ID) are missing on the server.',
+          'Plivo telephony credentials (PLIVO_AUTH_ID, PLIVO_AUTH_TOKEN, PLIVO_CALLER_ID) are missing on the server.',
       });
       return;
     }
@@ -5224,15 +4890,12 @@ async function startServer() {
       return;
     }
 
-    // Step 2: Place real outbound call via Exotel using ONLY the sheet-verified phone number.
-    // Note: Live "Calling" state is tracked in activeCallBySheetRow only after Exotel accepts
+    // Step 2: Place real outbound call via Plivo using ONLY the sheet-verified phone number.
+    // Note: Live "Calling" state is tracked in activeCallBySheetRow only after Plivo accepts
     // the call, and only final terminal statuses are written to Google Sheets so rows never get stuck.
-    const sid = getExotelSid();
-    const appId = getExotelAppId();
-    const callerId = getExotelCallerId();
-    const dialNumber = formatExotelDialNumber(verifiedCustomer.normalizedPhone);
+    const callerId = getTelephonyCallerId();
+    const dialNumber = formatE164Phone(verifiedCustomer.normalizedPhone);
     const appUrl = getPublicHttpOrigin(req) || (process.env.APP_URL || '').trim().replace(/\/$/, '');
-    const candidates = getExotelCandidateSubdomains(cleanEnvValue(process.env.EXOTEL_SUBDOMAIN));
 
     const safeLang: ConversationLanguage =
       language === 'Hindi' || language === 'English' || language === 'Hinglish'
@@ -5250,158 +4913,102 @@ async function startServer() {
 
     const verifiedStudentName = resolveVerifiedStudentName(verifiedCustomer.name);
     const webhookToken = crypto.randomBytes(24).toString('hex');
-    const safeCustomName = sanitizeExotelCustomFieldValue(verifiedStudentName, 60);
-    const safeCustomPhone = sanitizeExotelCustomFieldValue(
+    const safeCustomName = sanitizeCustomFieldValue(verifiedStudentName, 60);
+    const safeCustomPhone = sanitizeCustomFieldValue(
       verifiedCustomer.normalizedPhone,
       20
     );
 
-    const authCandidates = getExotelAuthHeaders();
-    const formatWarnings = inspectExotelCredentialFormat({
-      apiKey: process.env.EXOTEL_API_KEY,
-      apiToken: process.env.EXOTEL_API_TOKEN,
-      sid: process.env.EXOTEL_SID,
+    const answerParams = new URLSearchParams({
+      token: webhookToken,
+      mode: 'outbound',
+      row: String(verifiedCustomer.rowNumber),
+      customerId: sanitizeCustomFieldValue(verifiedCustomer.id, 40),
+      sheetId: sanitizeCustomFieldValue(spreadsheetId, 60),
+      name: safeCustomName,
+      phone: safeCustomPhone,
+      lang: safeLang,
+      voice: safeVoiceName,
     });
-    let lastErrorStatus = 502;
-    let lastErrorMessage = 'Exotel API rejected the outbound call request.';
-    let stopAllRetries = false;
+    const answerUrl = `${appUrl}/api/telephony/answer?${answerParams.toString()}`;
+    const hangupUrl = `${appUrl}/api/telephony/webhook?token=${encodeURIComponent(webhookToken)}`;
 
-    for (const subdomain of candidates) {
-      if (stopAllRetries) break;
-      const flowUrl = buildExotelFlowUrl(subdomain, sid, appId);
-      const params = new URLSearchParams({
-        From: dialNumber,
-        CallerId: callerId,
-        Url: flowUrl,
-        CallType: 'trans',
-        TimeOut: '30',
-        TimeLimit: '180',
-        CustomField: `row=${verifiedCustomer.rowNumber}|customerId=${sanitizeExotelCustomFieldValue(verifiedCustomer.id, 40)}|sheetId=${sanitizeExotelCustomFieldValue(spreadsheetId, 60)}|name=${safeCustomName}|phone=${safeCustomPhone}|lang=${safeLang}|voice=${safeVoiceName}`,
+    const callResult = await telephonyProvider.initiateOutboundCall({
+      toPhone: dialNumber,
+      fromPhone: callerId,
+      answerUrl,
+      hangupUrl,
+      timeoutSeconds: 30,
+      timeLimitSeconds: Math.min(600, MAX_CALL_DURATION_SECONDS),
+    });
+
+    if (callResult.ok) {
+      const callSid = callResult.callSid;
+      const nowMs = Date.now();
+      const record: InternalCallRecord = {
+        callSid,
+        callDirection: 'outbound',
+        ownerSub: verifiedUser.sub,
+        webhookToken,
+        spreadsheetId,
+        sheetTab: liveSheet.sheetTab,
+        rowNumber: verifiedCustomer.rowNumber,
+        customerName: verifiedStudentName || 'Unnamed Customer',
+        phone: verifiedCustomer.normalizedPhone,
+        email: verifiedCustomer.email || '',
+        company: verifiedCustomer.company || '',
+        location: verifiedCustomer.location || '',
+        extraFields: verifiedCustomer.extraFields,
+        language: safeLang,
+        voiceName: safeVoiceName,
+        systemPrompt: resolvedPrompt,
+        subdomain: callResult.apiHost,
+        telephonyAuthHeader: callResult.authHeader,
+        googleAccessToken: accessToken,
+        status: 'Calling',
+        startedAt: formatIstTimestamp(new Date(nowMs)),
+        endedAt: null,
+        durationSeconds: 0,
+        summary: '',
+        transcript: [],
+        sheetSynced: false,
+        interestedSheetSynced: false,
+        interestAnalysis: null,
+        bookingDetails: null,
+        bookingSheetSynced: false,
+        error: null,
+        terminal: false,
+        streamConnected: false,
+        startedAtMs: nowMs,
+        lastPolledTelephonyAt: nowMs,
+      };
+
+      storeCallRecord(record);
+      activeCallBySheetRow.set(
+        makeRowKey(spreadsheetId, liveSheet.sheetTab, verifiedCustomer.rowNumber),
+        callSid
+      );
+
+      console.log(
+        `[Outbound Call] Verified Sheet Row #${verifiedCustomer.rowNumber} -> CallSid=${callSid} Provider=plivo Host=${callResult.apiHost}`
+      );
+
+      res.json({
+        callSid,
+        status: 'Calling',
+        apiHost: callResult.apiHost,
+        customer: verifiedCustomer,
+        historyEntry: toPublicHistoryEntry(record),
       });
-      if (appUrl) {
-        params.set('StatusCallback', `${appUrl}/api/exotel/webhook?token=${webhookToken}`);
-        params.set('StatusCallbackEvents[0]', 'terminal');
-      }
+      return;
+    }
 
-      const endpoint = `https://${subdomain}/v1/Accounts/${encodeURIComponent(sid)}/Calls/connect.json`;
-      for (const authCandidate of authCandidates) {
-        try {
-          const exotelRes = await fetch(endpoint, {
-            method: 'POST',
-            headers: {
-              Authorization: `Basic ${authCandidate.header}`,
-              'Content-Type': 'application/x-www-form-urlencoded',
-            },
-            body: params.toString(),
-          });
-
-          const rawText = await exotelRes.text();
-          let body: Record<string, any> = {};
-          try {
-            body = JSON.parse(rawText);
-          } catch {
-            body = {};
-          }
-
-          if (exotelRes.ok) {
-            const callSid = String(body?.Call?.Sid || `exo_${Date.now()}`);
-            const nowMs = Date.now();
-            const record: InternalCallRecord = {
-              callSid,
-              callDirection: 'outbound',
-              ownerSub: verifiedUser.sub,
-              webhookToken,
-              spreadsheetId,
-              sheetTab: liveSheet.sheetTab,
-              rowNumber: verifiedCustomer.rowNumber,
-              customerName: verifiedStudentName || 'Unnamed Customer',
-              phone: verifiedCustomer.normalizedPhone,
-              email: verifiedCustomer.email || '',
-              company: verifiedCustomer.company || '',
-              location: verifiedCustomer.location || '',
-              extraFields: verifiedCustomer.extraFields,
-              language: safeLang,
-              voiceName: safeVoiceName,
-              systemPrompt: resolvedPrompt,
-              subdomain,
-              exotelAuthHeader: authCandidate.header,
-              googleAccessToken: accessToken,
-              status: 'Calling',
-              startedAt: formatIstTimestamp(new Date(nowMs)),
-              endedAt: null,
-              durationSeconds: 0,
-              summary: '',
-              transcript: [],
-              sheetSynced: false,
-              interestedSheetSynced: false,
-              interestAnalysis: null,
-              bookingDetails: null,
-              bookingSheetSynced: false,
-              error: null,
-              terminal: false,
-              streamConnected: false,
-              startedAtMs: nowMs,
-              lastPolledExotelAt: nowMs,
-            };
-
-            storeCallRecord(record);
-            activeCallBySheetRow.set(
-              makeRowKey(spreadsheetId, liveSheet.sheetTab, verifiedCustomer.rowNumber),
-              callSid
-            );
-
-            console.log(
-              `[Outbound Call] Verified Sheet Row #${verifiedCustomer.rowNumber} -> CallSid=${callSid} Cluster=${subdomain} AuthMode=${authCandidate.mode}`
-            );
-
-            res.json({
-              callSid,
-              status: 'Calling',
-              subdomain,
-              customer: verifiedCustomer,
-              historyEntry: toPublicHistoryEntry(record),
-            });
-            return;
-          }
-
-          const exotelMsg =
-            body?.RestException?.Message ||
-            body?.message ||
-            rawText.slice(0, 220) ||
-            `HTTP ${exotelRes.status}`;
-          if (exotelRes.status === 403) {
-            console.log(
-              `[Outbound Call Policy Block] Cluster=${subdomain} Status=403 Msg=${exotelMsg}`
-            );
-          } else {
-            console.warn(
-              `[Outbound Call Failed] Cluster=${subdomain} AuthMode=${authCandidate.mode} Status=${exotelRes.status} Msg=${exotelMsg}`
-            );
-          }
-          lastErrorStatus = exotelRes.status;
-          lastErrorMessage = explainExotelError({
-            subdomain,
-            httpStatus: exotelRes.status,
-            rawMessage: exotelMsg,
-            callerId,
-            appId,
-            formatWarnings,
-          });
-          if (exotelRes.status === 401) {
-            continue;
-          }
-          // Any non-401 response (400, 403 KYC/DND/Trial, 404 App ID, 429, 5xx) proves
-          // credentials matched this Exotel cluster — never fall through and overwrite it with another cluster's 401.
-          stopAllRetries = true;
-          break;
-        } catch (err) {
-          lastErrorStatus = 502;
-          lastErrorMessage = `Exotel (${subdomain}) network error: ${
-            err instanceof Error ? err.message : 'Connection failed'
-          }`;
-          break;
-        }
-      }
+    const lastErrorStatus = callResult.httpStatus || 502;
+    const lastErrorMessage = callResult.errorMessage || 'Plivo rejected the outbound call request.';
+    if (lastErrorStatus === 403) {
+      console.log(`[Outbound Call Policy Block] Provider=plivo Status=403 Msg=${lastErrorMessage}`);
+    } else {
+      console.warn(`[Outbound Call Failed] Provider=plivo Status=${lastErrorStatus} Msg=${lastErrorMessage}`);
     }
 
     // Record failed attempt in history and update sheet status to Failed
@@ -5423,7 +5030,7 @@ async function startServer() {
       language: safeLang,
       voiceName: safeVoiceName,
       systemPrompt: resolvedPrompt,
-      subdomain: candidates[0],
+      subdomain: telephonyProvider.apiHost,
       status: 'Failed',
       startedAt: formatIstTimestamp(),
       endedAt: formatIstTimestamp(),
@@ -5444,7 +5051,7 @@ async function startServer() {
       terminal: true,
       streamConnected: false,
       startedAtMs: Date.now(),
-      lastPolledExotelAt: Date.now(),
+      lastPolledTelephonyAt: Date.now(),
     };
     storeCallRecord(failedRecord);
 
@@ -5473,7 +5080,7 @@ async function startServer() {
     });
   });
 
-  // Live Interactive Browser Voice Demo (for Judges & Testing without PSTN/Exotel):
+  // Live Interactive Browser Voice Demo (for Judges & Testing without PSTN/Plivo):
   // Enforces the exact same live Google Sheet verification, DND, and duplicate-call guards,
   // then issues a single-use cryptographic ticket to bridge browser audio <-> Gemini Live.
   app.post('/api/calls/voice-demo', async (req, res) => {
@@ -5649,7 +5256,7 @@ async function startServer() {
       terminal: false,
       streamConnected: false,
       startedAtMs: nowMs,
-      lastPolledExotelAt: nowMs,
+      lastPolledTelephonyAt: nowMs,
     };
 
     storeCallRecord(record);
@@ -5792,7 +5399,7 @@ async function startServer() {
       terminal: false,
       streamConnected: false,
       startedAtMs: nowMs,
-      lastPolledExotelAt: nowMs,
+      lastPolledTelephonyAt: nowMs,
     };
 
     storeCallRecord(record);
@@ -5815,7 +5422,7 @@ async function startServer() {
     });
   });
 
-  // Read & persist server-side Inbound Greeting & Booking Instructions (used automatically on direct ExoPhone calls)
+  // Read & persist server-side Inbound Greeting & Booking Instructions (used automatically on direct Plivo calls)
   app.get('/api/config/inbound', async (req, res) => {
     const auth = await requireAuthorizedUser(
       req,
@@ -5928,7 +5535,7 @@ async function startServer() {
           typeof body.enforceCallingWindow === 'boolean'
             ? body.enforceCallingWindow
             : current.enforceCallingWindow,
-        exotelRatePerMinInr: body.exotelRatePerMinInr ?? current.exotelRatePerMinInr,
+        telephonyRatePerMinInr: body.telephonyRatePerMinInr ?? current.telephonyRatePerMinInr,
         geminiCostPerMinInr: body.geminiCostPerMinInr ?? current.geminiCostPerMinInr,
         humanHourlyCostInr: body.humanHourlyCostInr ?? current.humanHourlyCostInr,
         updatedAt: new Date().toISOString(),
@@ -7460,7 +7067,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
         : '';
 
     const bookings: InboundBookingRecord[] = Array.from(inboundBookingsById.values())
-      .filter((b) => !b.ownerSub || b.ownerSub === 'inbound-exotel' || b.ownerSub === auth.user.sub)
+      .filter((b) => !b.ownerSub || b.ownerSub === 'inbound-telephony' || b.ownerSub === auth.user.sub)
       .map(({ syncedSpreadsheetIds, ...rest }) => ({
         ...rest,
         sheetSynced: spreadsheetIdParam
@@ -7542,7 +7149,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
     const verifiedUser = auth.user;
 
     const entries = Array.from(callRecords.values())
-      .filter((rec) => rec.ownerSub === verifiedUser.sub || rec.ownerSub === 'inbound-exotel' || !rec.ownerSub)
+      .filter((rec) => rec.ownerSub === verifiedUser.sub || rec.ownerSub === 'inbound-telephony' || !rec.ownerSub)
       .sort((a, b) => b.startedAtMs - a.startedAtMs)
       .map(toPublicHistoryEntry);
     res.json({ history: entries });
@@ -7560,7 +7167,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
     const rec = callRecords.get(req.params.callSid);
     if (
       !rec ||
-      (rec.ownerSub !== verifiedUser.sub && rec.ownerSub !== 'inbound-exotel' && Boolean(rec.ownerSub))
+      (rec.ownerSub !== verifiedUser.sub && rec.ownerSub !== 'inbound-telephony' && Boolean(rec.ownerSub))
     ) {
       res.status(404).json({ error: 'Call record not found.' });
       return;
@@ -7569,7 +7176,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
     if (rec.finalizingPromise) {
       await rec.finalizingPromise;
     } else {
-      await pollExotelCallStatus(rec);
+      await pollTelephonyCallStatus(rec);
     }
 
     res.json({
@@ -7903,73 +7510,115 @@ Return JSON: {"subject": "...", "message": "..."}`,
     }
   });
 
-  const handleExotelWebhook = async (req: express.Request, res: express.Response) => {
+  const handleTelephonyWebhook = async (req: express.Request, res: express.Response) => {
     const payload = {
       ...req.query,
       ...(req.body && typeof req.body === 'object' ? req.body : {}),
-    };
-    const callSid = String(payload.CallSid || payload.call_sid || '').trim();
-    const providedToken = String(req.query.token || payload.token || '').trim();
-    const rawStatus = String(payload.Status || payload.CallStatus || payload.status || 'completed').toLowerCase();
-    const rawDuration = Number(payload.Duration || payload.ConversationDuration || 0);
+    } as Record<string, unknown>;
+    const event = telephonyProvider.parseWebhookEvent(payload, String(req.query.token || ''));
 
-    const rec = callSid ? callRecords.get(callSid) : undefined;
-    if (!rec || !providedToken || !timingSafeEqualStrings(providedToken, rec.webhookToken)) {
+    // Match by CallUUID/RequestUUID, or fall back to unique webhookToken for Plivo RequestUUID vs CallUUID transitions
+    let rec = event.callSid ? callRecords.get(event.callSid) : undefined;
+    if (!rec && event.token) {
+      rec = Array.from(callRecords.values()).find((r) =>
+        timingSafeEqualStrings(event.token, r.webhookToken)
+      );
+    }
+
+    if (!rec || !event.token || !timingSafeEqualStrings(event.token, rec.webhookToken)) {
       res.status(401).json({ error: 'Unauthorized webhook callback.' });
       return;
     }
 
-    console.log(`[Exotel Webhook] Verified CallSid=${callSid} Status=${rawStatus}`);
+    console.log(
+      `[Telephony Webhook] Provider=plivo Verified CallSid=${rec.callSid} EventCallSid=${event.callSid || 'n/a'} Status=${event.rawStatus}`
+    );
 
-    if (Number.isFinite(rawDuration) && rawDuration > 0) {
-      rec.durationSeconds = Math.min(86400, Math.round(rawDuration));
+    if (event.durationSeconds > 0) {
+      rec.durationSeconds = event.durationSeconds;
     }
-    const mapped = mapExotelStatusToCallStatus(rawStatus);
-    rec.status = mapped;
-    if (TERMINAL_EXOTEL_STATUSES.has(rawStatus)) {
+    rec.status = event.mappedStatus;
+    if (event.isTerminal) {
       const wasTerminal = rec.terminal;
-      await finalizeCallRecord(rec, mapped);
+      await finalizeCallRecord(rec, event.mappedStatus);
       if (!wasTerminal) {
         console.log(
-          `[Exotel Lifecycle] call_ended callSid=${callSid} source=exotel_webhook status=${rec.status} durationSeconds=${rec.durationSeconds} turns=${rec.transcript.length}`
+          `[Telephony Lifecycle] call_ended callSid=${rec.callSid} source=plivo_webhook status=${rec.status} durationSeconds=${rec.durationSeconds} turns=${rec.transcript.length}`
         );
         recordVoicebotEvent(
           'call_ended',
-          `callSid=${callSid} status=${rec.status} duration=${rec.durationSeconds}s (webhook)`
+          `callSid=${rec.callSid} status=${rec.status} duration=${rec.durationSeconds}s (webhook)`
         );
       }
     } else {
       persistCallRecordToFirestore(rec);
     }
 
-    res.json({ received: true, callSid, status: rawStatus });
+    res.json({ received: true, callSid: rec.callSid, status: event.rawStatus });
   };
 
-  app.post('/api/exotel/webhook', handleExotelWebhook);
-  app.get('/api/exotel/webhook', handleExotelWebhook);
+  app.post('/api/telephony/webhook', handleTelephonyWebhook);
+  app.get('/api/telephony/webhook', handleTelephonyWebhook);
 
-  // Supports Exotel Voicebot Dynamic URL mode (returns wss:// URL when queried over HTTPS GET or POST)
-  const handleExotelDynamicUrl = (req: express.Request, res: express.Response) => {
-    const wsUrl = getVoicebotWsUrl(req);
+  // Plivo Answer URL: returns `<Response><Stream bidirectional="true" ...>wss://...</Stream></Response>`
+  // Handles both Outbound campaign calls (query params forwarded as extraHeaders) and direct Inbound calls.
+  const handleTelephonyAnswer = (req: express.Request, res: express.Response) => {
+    const params = {
+      ...req.query,
+      ...(req.body && typeof req.body === 'object' ? req.body : {}),
+    } as Record<string, unknown>;
+    const wsUrl = getTelephonyStreamWsUrl(req);
+    const sampleRate = telephonyProvider.getDefaultSampleRate();
+
+    const meta: Record<string, string> = {};
+    for (const key of ['mode', 'row', 'customerId', 'sheetId', 'name', 'phone', 'lang', 'voice', 'token']) {
+      const val = params[key];
+      if (val !== undefined && val !== null && String(val).trim()) {
+        meta[key] = String(val).trim();
+      }
+    }
+    if (params.CallUUID) meta.callSid = String(params.CallUUID).trim();
+    if (params.From) meta.from = String(params.From).trim();
+    if (params.To) meta.to = String(params.To).trim();
+
+    const extraHeaders = serializePlivoExtraHeaders(meta);
+    const xml = telephonyProvider.buildStreamAnswerXml({
+      wsUrl,
+      sampleRate,
+      extraHeaders,
+    });
+
+    recordVoicebotEvent(
+      'http_answer_xml',
+      `${req.method} ${req.path} mode=${meta.mode || 'inbound'} rate=${sampleRate}Hz -> ${redactWsSecret(wsUrl) || '(empty)'}`
+    );
+    console.log(
+      `[Plivo Answer XML] ${req.method} ${req.path} mode=${meta.mode || 'inbound'} callUuid=${meta.callSid || 'n/a'} ws=${redactWsSecret(wsUrl)}`
+    );
+
+    res.setHeader('Content-Type', 'text/xml; charset=utf-8');
+    res.send(xml);
+  };
+  app.get('/api/telephony/answer', handleTelephonyAnswer);
+  app.post('/api/telephony/answer', handleTelephonyAnswer);
+
+  // Returns the dynamic authenticated `wss://` streaming endpoint URL for inspection/diagnostics
+  const handleTelephonyStreamUrl = (req: express.Request, res: express.Response) => {
+    const wsUrl = getTelephonyStreamWsUrl(req);
     const safeWsUrlForLog = redactWsSecret(wsUrl);
     recordVoicebotEvent(
-      'http_dynamic_url',
+      'http_stream_url',
       `${req.method} ${req.path} -> ${safeWsUrlForLog || '(empty)'}`
     );
-    console.log(`[Exotel Dynamic URL] ${req.method} ${req.path} -> ${safeWsUrlForLog}`);
-    res.json({ url: wsUrl });
+    res.json({ provider: telephonyProvider.id, url: wsUrl });
   };
-  app.get('/api/exotel/voicebot-url', handleExotelDynamicUrl);
-  app.post('/api/exotel/voicebot-url', handleExotelDynamicUrl);
-  app.get('/exotel/media-stream', handleExotelDynamicUrl);
-  app.post('/exotel/media-stream', handleExotelDynamicUrl);
-  app.get('/ws/exotel-voicebot', handleExotelDynamicUrl);
-  app.post('/ws/exotel-voicebot', handleExotelDynamicUrl);
-  app.get('/exotel/voicebot', handleExotelDynamicUrl);
-  app.post('/exotel/voicebot', handleExotelDynamicUrl);
+  app.get('/api/telephony/stream-url', handleTelephonyStreamUrl);
+  app.post('/api/telephony/stream-url', handleTelephonyStreamUrl);
+  app.get('/ws/telephony-stream', handleTelephonyStreamUrl);
+  app.post('/ws/telephony-stream', handleTelephonyStreamUrl);
 
   const server = http.createServer(app);
-  const exotelWss = new WebSocketServer({ noServer: true, maxPayload: 512 * 1024 });
+  const telephonyWss = new WebSocketServer({ noServer: true, maxPayload: 512 * 1024 });
   const voiceDemoWss = new WebSocketServer({ noServer: true, maxPayload: 512 * 1024 });
 
   server.on('upgrade', (request, socket, head) => {
@@ -7993,8 +7642,8 @@ Return JSON: {"subject": "...", "message": "..."}`,
       voiceDemoWss.handleUpgrade(request, socket, head, (ws) => {
         voiceDemoWss.emit('connection', ws, request, record);
       });
-    } else if (isExotelVoicebotPath(pathname)) {
-      const configuredWsSecret = getExotelWsSecret();
+    } else if (telephonyProvider.isStreamPath(pathname)) {
+      const configuredWsSecret = getTelephonyWsSecret();
       const providedSecret = (parsedUrl.searchParams.get('secret') || '').trim();
       if (
         !configuredWsSecret ||
@@ -8002,15 +7651,15 @@ Return JSON: {"subject": "...", "message": "..."}`,
         !timingSafeEqualStrings(providedSecret, configuredWsSecret)
       ) {
         recordVoicebotEvent('ws_upgrade_rejected_401', `Rejected unauthorized upgrade on ${pathname}`);
-        console.warn(`[Exotel Voicebot WS] Rejected unauthenticated upgrade on ${pathname} (HTTP 401)`);
+        console.warn(`[Plivo Stream WS] Rejected unauthenticated upgrade on ${pathname} (HTTP 401)`);
         socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;
       }
       recordVoicebotEvent('ws_upgrade', `Accepted authenticated upgrade on ${pathname}`);
-      console.log(`[Exotel Voicebot WS] Authenticated upgrade accepted on ${pathname}`);
-      exotelWss.handleUpgrade(request, socket, head, (ws) => {
-        exotelWss.emit('connection', ws, request);
+      console.log(`[Plivo Stream WS] Authenticated upgrade accepted on ${pathname}`);
+      telephonyWss.handleUpgrade(request, socket, head, (ws) => {
+        telephonyWss.emit('connection', ws, request);
       });
     } else {
       recordVoicebotEvent('ws_upgrade_rejected', `Rejected upgrade on unknown path ${pathname}`);
@@ -8019,16 +7668,16 @@ Return JSON: {"subject": "...", "message": "..."}`,
     }
   });
 
-  // Exotel Voicebot Applet (8kHz/16kHz PCM16) <-> STT -> Gemma 4 -> TTS (Hindi / English / Hinglish)
-  exotelWss.on('connection', (exotelWs: WebSocket, request: http.IncomingMessage) => {
-    const reqUrl = new URL(request?.url || '/exotel/media-stream', 'http://localhost');
+  // Plivo Bidirectional Audio Stream (8 kHz / 16 kHz PCM16) <-> STT -> Gemma 4 -> TTS (Hindi / English / Hinglish)
+  telephonyWss.on('connection', (streamWs: WebSocket, request: http.IncomingMessage) => {
+    const reqUrl = new URL(request?.url || '/ws/telephony-stream', 'http://localhost');
     let liveSession: GemmaVoiceSession | null = null;
     let connectingLive = false;
     let streamSid: string | null = null;
     let activeRecord: InternalCallRecord | null = null;
     let activeLanguage: ConversationLanguage = 'Hinglish';
-    let exotelSampleRate: 8000 | 16000 | 24000 = 8000;
-    let pcmChunker = new ExotelPcmChunker(8000, 200);
+    let streamSampleRate: TelephonySampleRate = telephonyProvider.getDefaultSampleRate();
+    let pcmChunker = new PcmStreamChunker(streamSampleRate, 100);
     let outboundSeq = 0;
     let outboundDurationMs = 0;
     let inboundFrames = 0;
@@ -8093,9 +7742,9 @@ Return JSON: {"subject": "...", "message": "..."}`,
 
     // Keep reverse proxies (Render / Cloudflare / Nginx) from dropping idle WebSockets
     const pingTimer = setInterval(() => {
-      if (exotelWs.readyState === WebSocket.OPEN) {
+      if (streamWs.readyState === WebSocket.OPEN) {
         try {
-          exotelWs.ping();
+          streamWs.ping();
         } catch {
           // ignore
         }
@@ -8109,7 +7758,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
       endCallDetectedAtMs = Date.now();
       const sidLabel = activeRecord?.callSid || 'unknown';
       console.log(
-        `[Exotel Lifecycle] conversation_end callSid=${sidLabel} source=${source} reason=${reason} language=${activeLanguage}`
+        `[Telephony Lifecycle] conversation_end callSid=${sidLabel} source=${source} reason=${reason} language=${activeLanguage}`
       );
       recordVoicebotEvent(
         'conversation_end',
@@ -8117,7 +7766,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
       );
     };
 
-    const closeExotelSocketCleanly = (reason: string) => {
+    const closeStreamSocketCleanly = (reason: string) => {
       if (wsCloseInitiated || isClosed) return;
       wsCloseInitiated = true;
       endCallPhase = 'closing';
@@ -8130,14 +7779,17 @@ Return JSON: {"subject": "...", "message": "..."}`,
         }
         liveSession = null;
       }
-      if (exotelWs.readyState === WebSocket.OPEN || exotelWs.readyState === WebSocket.CONNECTING) {
+      if (activeRecord?.callSid) {
+        void telephonyProvider.hangupCall(activeRecord.callSid, activeRecord.telephonyAuthHeader);
+      }
+      if (streamWs.readyState === WebSocket.OPEN || streamWs.readyState === WebSocket.CONNECTING) {
         try {
-          exotelWs.close(1000, reason.slice(0, 100) || 'Conversation completed');
-          // Ensure reverse proxies (e.g. Render) never stall waiting for a remote close handshake
+          streamWs.close(1000, reason.slice(0, 100) || 'Conversation completed');
+          // Ensure reverse proxies never stall waiting for a remote close handshake
           forceTerminateTimer = setTimeout(() => {
-            if (exotelWs.readyState !== WebSocket.CLOSED) {
+            if (streamWs.readyState !== WebSocket.CLOSED) {
               try {
-                exotelWs.terminate();
+                streamWs.terminate();
               } catch {
                 // ignore
               }
@@ -8152,35 +7804,26 @@ Return JSON: {"subject": "...", "message": "..."}`,
       }
     };
 
-    const onGoodbyeAudioCompleted = (source: 'exotel_mark' | 'playback_timer' | 'safety_timeout') => {
+    const onGoodbyeAudioCompleted = (source: 'provider_checkpoint' | 'playback_timer' | 'safety_timeout') => {
       if (goodbyeAudioCompletedLogged || isClosed) return;
       goodbyeAudioCompletedLogged = true;
       clearTerminationTimers();
       const waitedMs = endCallDetectedAtMs > 0 ? Math.max(0, Date.now() - endCallDetectedAtMs) : 0;
       const sidLabel = activeRecord?.callSid || 'unknown';
       console.log(
-        `[Exotel Lifecycle] goodbye_audio_completed callSid=${sidLabel} source=${source} reason=${endCallReason || 'completed'} waitedMs=${waitedMs}`
+        `[Telephony Lifecycle] goodbye_audio_completed callSid=${sidLabel} source=${source} reason=${endCallReason || 'completed'} waitedMs=${waitedMs}`
       );
       recordVoicebotEvent(
         'goodbye_audio_completed',
         `callSid=${sidLabel} source=${source} waited=${waitedMs}ms`
       );
-      // Closing the AgentStream WebSocket cleanly exits the Voicebot applet and advances Exotel Flow to Hangup
-      closeExotelSocketCleanly(endCallReason || 'conversation_completed');
+      closeStreamSocketCleanly(endCallReason || 'conversation_completed');
     };
 
-    const sendExotelMarkEvent = (markName: string) => {
-      if (exotelWs.readyState !== WebSocket.OPEN) return;
-      outboundSeq += 1;
+    const sendStreamCheckpoint = (markName: string) => {
+      if (streamWs.readyState !== WebSocket.OPEN || !streamSid) return;
       try {
-        exotelWs.send(
-          JSON.stringify({
-            event: 'mark',
-            sequence_number: String(outboundSeq),
-            stream_sid: streamSid || activeRecord?.callSid || 'stream',
-            mark: { name: markName },
-          })
-        );
+        streamWs.send(telephonyProvider.encodeCheckpointFrame(streamSid, markName));
       } catch {
         // fallback timer will still close cleanly
       }
@@ -8201,21 +7844,21 @@ Return JSON: {"subject": "...", "message": "..."}`,
         goodbyeSafetyTimer = null;
       }
 
-      // Flush any trailing buffered closing PCM audio before marking playback end
+      // Flush any trailing buffered closing PCM audio before sending checkpoint
       const tail = pcmChunker.flush();
       if (tail) {
-        sendExotelAudioChunk(tail);
+        sendStreamAudioChunk(tail);
       }
 
-      // Ask Exotel AgentStream to notify us when all queued closing audio finishes playing
-      sendExotelMarkEvent(GOODBYE_MARK_NAME);
+      // Ask Plivo to send `playedStream` when queued closing audio finishes playing
+      sendStreamCheckpoint(GOODBYE_MARK_NAME);
 
       const waitMs = computeGoodbyePlaybackWaitMs({
         playbackDrainEndMs,
         nowMs: Date.now(),
       });
       console.log(
-        `[Exotel Lifecycle] Waiting for closing audio playback (mark=${GOODBYE_MARK_NAME}, fallbackWaitMs=${waitMs})`
+        `[Telephony Lifecycle] Waiting for closing audio playback (checkpoint=${GOODBYE_MARK_NAME}, fallbackWaitMs=${waitMs})`
       );
       playbackFallbackTimer = setTimeout(() => {
         onGoodbyeAudioCompleted('playback_timer');
@@ -8258,35 +7901,32 @@ Return JSON: {"subject": "...", "message": "..."}`,
       appendTranscriptTurn(activeRecord, speaker, text, { exactFragment });
     };
 
-    const sendExotelAudioChunk = (pcmChunk: Uint8Array) => {
-      if (exotelWs.readyState !== WebSocket.OPEN || pcmChunk.byteLength === 0) return;
+    const sendStreamAudioChunk = (pcmChunk: Uint8Array) => {
+      if (streamWs.readyState !== WebSocket.OPEN || pcmChunk.byteLength === 0) return;
       outboundSeq += 1;
       outboundChunks += 1;
       const nowMs = Date.now();
-      const chunkMs = Math.round((pcmChunk.byteLength / (exotelSampleRate * 2)) * 1000);
+      const chunkMs = Math.round((pcmChunk.byteLength / (streamSampleRate * 2)) * 1000);
       outboundDurationMs += chunkMs;
       playbackDrainEndMs = Math.max(nowMs, playbackDrainEndMs) + chunkMs;
-      exotelWs.send(
-        JSON.stringify({
-          event: 'media',
-          sequence_number: String(outboundSeq),
-          stream_sid: streamSid || activeRecord?.callSid || 'stream',
-          media: {
-            chunk: String(outboundSeq),
-            timestamp: String(outboundDurationMs),
-            payload: Buffer.from(pcmChunk).toString('base64'),
-          },
+      streamWs.send(
+        telephonyProvider.encodeAudioFrame({
+          pcmChunk,
+          sampleRate: streamSampleRate,
+          streamId: streamSid || activeRecord?.callSid || 'stream',
+          sequenceNumber: outboundSeq,
+          timestampMs: outboundDurationMs,
         })
       );
       if (outboundChunks === 1) {
         recordVoicebotEvent(
           'first_audio_sent',
-          `Sent first ${pcmChunk.byteLength}B PCM chunk @ ${exotelSampleRate}Hz to Exotel`
+          `Sent first ${pcmChunk.byteLength}B PCM chunk @ ${streamSampleRate}Hz to Plivo`
         );
       }
     };
 
-    const forwardExotelMediaToGemma = (payloadB64: string) => {
+    const forwardStreamMediaToGemma = (payloadB64: string) => {
       if (!liveSession || !payloadB64 || endCallPhase !== 'active') {
         return;
       }
@@ -8300,7 +7940,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
           customerAudioActivityFrames += 1;
         }
       }
-      const pcm16k = resamplePcm16(pcmIn, exotelSampleRate, 16000);
+      const pcm16k = resamplePcm16(pcmIn, streamSampleRate, 16000);
       if (pcm16k.byteLength < 2) return;
       liveSession.pushAudio16k(pcm16k);
     };
@@ -8318,7 +7958,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
       const sidLabel = activeRecord?.callSid || 'unknown';
       const closeDetail = `${reason || 'ended'} (inFrames=${inboundFrames}, outChunks=${outboundChunks})`;
       recordVoicebotEvent('websocket_closed', `callSid=${sidLabel} ${closeDetail}`);
-      console.log(`[Exotel Lifecycle] websocket_closed callSid=${sidLabel} ${closeDetail}`);
+      console.log(`[Telephony Lifecycle] websocket_closed callSid=${sidLabel} ${closeDetail}`);
 
       if (liveSession) {
         try {
@@ -8336,7 +7976,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
           activeRecord.transcript.length > 0 || outboundChunks > 0 ? 'Completed' : 'No Answer';
         await finalizeCallRecord(activeRecord, finalStatus);
         console.log(
-          `[Exotel Lifecycle] call_ended callSid=${activeRecord.callSid} status=${activeRecord.status} reason=${endCallReason || reason || 'ended'} durationSeconds=${activeRecord.durationSeconds} turns=${activeRecord.transcript.length}`
+          `[Telephony Lifecycle] call_ended callSid=${activeRecord.callSid} status=${activeRecord.status} reason=${endCallReason || reason || 'ended'} durationSeconds=${activeRecord.durationSeconds} turns=${activeRecord.transcript.length}`
         );
         recordVoicebotEvent(
           'call_ended',
@@ -8345,21 +7985,20 @@ Return JSON: {"subject": "...", "message": "..."}`,
       }
     };
 
-    exotelWs.on('message', async (raw) => {
+    streamWs.on('message', async (raw) => {
       try {
-        const msg = JSON.parse(raw.toString());
-        const eventType = String(msg.event || '').toLowerCase();
+        const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+        const frame = telephonyProvider.parseMediaStreamFrame(msg, reqUrl.searchParams);
 
-        if (eventType === 'connected') {
-          recordVoicebotEvent('ws_connected', 'Exotel sent connected handshake');
-          console.log('[Exotel Voicebot WS] Handshake connected');
+        if (frame.type === 'connected') {
+          recordVoicebotEvent('ws_connected', 'Plivo sent connected handshake');
+          console.log('[Plivo Stream WS] Handshake connected');
           return;
         }
 
-        if (eventType === 'mark') {
-          const markName = String(msg.mark?.name || msg.name || '').trim();
+        if (frame.type === 'mark_played') {
           if (
-            markName === GOODBYE_MARK_NAME &&
+            frame.name === GOODBYE_MARK_NAME &&
             endCallPhase === 'waiting_playback_completion' &&
             !goodbyeAudioCompletedLogged
           ) {
@@ -8367,15 +8006,14 @@ Return JSON: {"subject": "...", "message": "..."}`,
               clearTimeout(playbackFallbackTimer);
               playbackFallbackTimer = null;
             }
-            // Brief 250ms telephony DAC flush cushion after Exotel confirms playback completion
             markCloseCushionTimer = setTimeout(() => {
-              onGoodbyeAudioCompleted('exotel_mark');
+              onGoodbyeAudioCompleted('provider_checkpoint');
             }, 250);
           }
           return;
         }
 
-        if (eventType === 'clear') {
+        if (frame.type === 'cleared') {
           if (endCallPhase !== 'waiting_playback_completion' && endCallPhase !== 'closing') {
             pcmChunker.clear();
             playbackDrainEndMs = Date.now();
@@ -8383,26 +8021,26 @@ Return JSON: {"subject": "...", "message": "..."}`,
           return;
         }
 
-        if (eventType === 'start') {
+        if (frame.type === 'start') {
           if (liveSession || connectingLive) {
             return;
           }
           connectingLive = true;
 
-          const startMeta = extractExotelStartMetadata(msg, reqUrl.searchParams);
-          streamSid = startMeta.streamSid;
-          exotelSampleRate = startMeta.sampleRate;
-          pcmChunker = new ExotelPcmChunker(exotelSampleRate, 200);
+          const startMeta = frame.metadata;
+          streamSid = startMeta.streamId;
+          streamSampleRate = startMeta.sampleRate;
+          pcmChunker = new PcmStreamChunker(streamSampleRate, 100);
           lastActivityAtMs = Date.now();
 
-          const parsedCustom = parseExotelCustomField(startMeta.customRaw);
+          const parsedCustom = parseCustomField(startMeta.customRaw);
           const normFrom = startMeta.from ? normalizeIndianPhone(startMeta.from).normalized : '';
           const normTo = startMeta.to ? normalizeIndianPhone(startMeta.to).normalized : '';
-          const exoDigits = getExotelCallerId().replace(/\D/g, '').slice(-10);
+          const callerIdDigits = getTelephonyCallerId().replace(/\D/g, '').slice(-10);
           const toDigits = String(startMeta.to || '').replace(/\D/g, '').slice(-10);
           const fromDigits = String(startMeta.from || '').replace(/\D/g, '').slice(-10);
-          const matchesConfiguredExoPhone = Boolean(
-            exoDigits && (toDigits === exoDigits || fromDigits === exoDigits)
+          const matchesConfiguredNumber = Boolean(
+            callerIdDigits && (toDigits === callerIdDigits || fromDigits === callerIdDigits)
           );
 
           const isLocalOutboundCandidate = (
@@ -8413,11 +8051,11 @@ Return JSON: {"subject": "...", "message": "..."}`,
             r: InternalCallRecord | undefined
           ): r is InternalCallRecord => Boolean(isLocalOutboundCandidate(r) && !r.streamConnected);
 
-          // Match an existing active outbound call strictly by CallSid, custom row+phone, or customer phone number
-          // (never hijack an unrelated outbound call when an inbound customer dials our ExoPhone directly!)
           let matchedOutbound: InternalCallRecord | null = null;
           if (startMeta.callSid && isLocalOutboundCandidate(callRecords.get(startMeta.callSid))) {
             matchedOutbound = callRecords.get(startMeta.callSid)!;
+          } else if (parsedCustom.callSid && isLocalOutboundCandidate(callRecords.get(parsedCustom.callSid))) {
+            matchedOutbound = callRecords.get(parsedCustom.callSid)!;
           } else if (parsedCustom.rowNumber && parsedCustom.phone) {
             matchedOutbound =
               Array.from(callRecords.values()).find(
@@ -8434,13 +8072,13 @@ Return JSON: {"subject": "...", "message": "..."}`,
                   (r) =>
                     isUnattachedOutboundCandidate(r) &&
                     nowMs - r.startedAtMs <= 3 * 60_000 &&
-                    ((normFrom && r.phone === normFrom && fromDigits !== exoDigits) ||
-                      (normTo && r.phone === normTo && toDigits !== exoDigits))
+                    ((normFrom && r.phone === normFrom && fromDigits !== callerIdDigits) ||
+                      (normTo && r.phone === normTo && toDigits !== callerIdDigits))
                 )
                 .sort((a, b) => b.startedAtMs - a.startedAtMs)[0] ?? null;
           }
 
-          let modeDetection = detectExotelCallMode({
+          let modeDetection = detectCallMode({
             customRaw: startMeta.customRaw,
             customParams: startMeta.customParams,
             from: startMeta.from,
@@ -8448,7 +8086,6 @@ Return JSON: {"subject": "...", "message": "..."}`,
             hasMatchedOutboundRecord: Boolean(matchedOutbound),
           });
 
-          // Only fall back to most-recent unattached outbound call when outbound metadata was explicitly present
           if (!matchedOutbound && modeDetection.hasOutboundMetadata) {
             const nowMs = Date.now();
             matchedOutbound =
@@ -8459,24 +8096,21 @@ Return JSON: {"subject": "...", "message": "..."}`,
 
           let matched: InternalCallRecord | null = matchedOutbound;
 
-          // Cross-server / restart resilience & Direct Inbound Call handling:
-          // Verify Exotel legitimacy via account_sid, Exotel REST API CallSid lookup, or configured ExoPhone match
           if (!matched) {
-            const configuredSid = getExotelSid().toLowerCase();
-            const accountSidMatches =
-              Boolean(configuredSid) &&
-              Boolean(startMeta.accountSid) &&
-              startMeta.accountSid.toLowerCase() === configuredSid;
+            const configuredAccountId = getTelephonyAccountId().toLowerCase();
+            const accountMatches =
+              Boolean(configuredAccountId) &&
+              Boolean(startMeta.accountId) &&
+              startMeta.accountId.toLowerCase() === configuredAccountId;
 
-            let apiCheck: Awaited<ReturnType<typeof verifyExotelCallSidWithApi>> = { valid: false };
-            if (!accountSidMatches && startMeta.callSid) {
-              apiCheck = await verifyExotelCallSidWithApi(startMeta.callSid);
+            let apiCheck: Awaited<ReturnType<typeof telephonyProvider.fetchCallStatus>> = { found: false };
+            if (!accountMatches && startMeta.callSid) {
+              apiCheck = await telephonyProvider.fetchCallStatus(startMeta.callSid);
             }
 
-            if (accountSidMatches || apiCheck.valid || matchesConfiguredExoPhone) {
-              const combinedCustomRaw = apiCheck.customField || startMeta.customRaw;
-              modeDetection = detectExotelCallMode({
-                customRaw: combinedCustomRaw,
+            if (accountMatches || apiCheck.found || matchesConfiguredNumber) {
+              modeDetection = detectCallMode({
+                customRaw: startMeta.customRaw,
                 customParams: startMeta.customParams,
                 from: apiCheck.from || startMeta.from,
                 to: apiCheck.to || startMeta.to,
@@ -8484,7 +8118,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
               });
               const apiCustom = modeDetection.parsedCustom;
               const nowMs = Date.now();
-              const attachedSid = startMeta.callSid || `exo_${modeDetection.mode}_${nowMs}`;
+              const attachedSid = startMeta.callSid || `plivo_${modeDetection.mode}_${nowMs}`;
               const rawCallerPhone =
                 modeDetection.mode === 'inbound'
                   ? apiCheck.from || startMeta.from || modeDetection.callerPhone || 'Unknown Caller'
@@ -8511,7 +8145,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
               const attachedRecord: InternalCallRecord = {
                 callSid: attachedSid,
                 callDirection: isInboundCall ? 'inbound' : 'outbound',
-                ownerSub: isInboundCall ? 'inbound-exotel' : 'exotel-stream',
+                ownerSub: isInboundCall ? 'inbound-telephony' : 'telephony-stream',
                 webhookToken: crypto.randomBytes(24).toString('hex'),
                 spreadsheetId: apiCustom.sheetId || '',
                 sheetTab: isInboundCall ? BOOKINGS_SHEET_TAB_NAME : '',
@@ -8529,10 +8163,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
                   ? inboundAgentConfig.inboundPrompt
                   : getDefaultPromptForLanguage(resolvedLang),
                 inboundGreeting: isInboundCall ? inboundAgentConfig.inboundGreeting : undefined,
-                subdomain:
-                  apiCheck.subdomain ||
-                  sanitizeExotelSubdomain(cleanEnvValue(process.env.EXOTEL_SUBDOMAIN)) ||
-                  'api.exotel.com',
+                subdomain: telephonyProvider.apiHost,
                 status: 'Calling',
                 startedAt: formatIstTimestamp(new Date(nowMs)),
                 endedAt: null,
@@ -8548,7 +8179,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
                 terminal: false,
                 streamConnected: true,
                 startedAtMs: nowMs,
-                lastPolledExotelAt: nowMs,
+                lastPolledTelephonyAt: nowMs,
               };
               matched = attachedRecord;
               storeCallRecord(attachedRecord);
@@ -8561,17 +8192,17 @@ Return JSON: {"subject": "...", "message": "..."}`,
                   at: new Date().toISOString(),
                 });
               }
-              const verifiedBy = accountSidMatches
-                ? 'account_sid'
-                : apiCheck.valid
-                  ? 'exotel_api'
-                  : 'exophone_match';
+              const verifiedBy = accountMatches
+                ? 'account_id'
+                : apiCheck.found
+                  ? 'plivo_api'
+                  : 'caller_id_match';
               recordVoicebotEvent(
                 isInboundCall ? 'inbound_call_attached' : 'ws_attached_verified',
-                `Mode=${modeDetection.mode} (${modeDetection.reason}) via ${verifiedBy} CallSid=${attachedSid} Phone=${resolvedPhone} Rate=${exotelSampleRate}Hz`
+                `Mode=${modeDetection.mode} (${modeDetection.reason}) via ${verifiedBy} CallSid=${attachedSid} Phone=${resolvedPhone} Rate=${streamSampleRate}Hz`
               );
               console.log(
-                `[Exotel Voicebot WS] Attached ${modeDetection.mode.toUpperCase()} call CallSid=${attachedSid} Phone=${resolvedPhone} Reason=${modeDetection.reason} (verifiedBy=${verifiedBy})`
+                `[Plivo Stream WS] Attached ${modeDetection.mode.toUpperCase()} call CallSid=${attachedSid} Phone=${resolvedPhone} Reason=${modeDetection.reason} (verifiedBy=${verifiedBy})`
               );
             }
           }
@@ -8580,12 +8211,12 @@ Return JSON: {"subject": "...", "message": "..."}`,
             connectingLive = false;
             recordVoicebotEvent(
               'ws_rejected_1008',
-              `Rejected unverified start (callSid=${startMeta.callSid || 'none'}, accountSid=${startMeta.accountSid || 'none'})`
+              `Rejected unverified start (callSid=${startMeta.callSid || 'none'}, accountId=${startMeta.accountId || 'none'})`
             );
             console.warn(
-              `[Exotel Voicebot WS] Rejected unverified media stream start (callSid=${startMeta.callSid || 'none'}, accountSid=${startMeta.accountSid || 'none'}).`
+              `[Plivo Stream WS] Rejected unverified media stream start (callSid=${startMeta.callSid || 'none'}, accountId=${startMeta.accountId || 'none'}).`
             );
-            exotelWs.close(1008, 'No matching verified Exotel call session');
+            streamWs.close(1008, 'No matching verified Plivo call session');
             return;
           }
 
@@ -8595,30 +8226,29 @@ Return JSON: {"subject": "...", "message": "..."}`,
           activeRecord.status = 'Calling';
           persistCallRecordToFirestore(activeRecord);
 
-          // Hard max call duration enforcement (force-closes stream after MAX_CALL_DURATION_SECONDS)
           if (!maxCallDurationTimer) {
             maxCallDurationTimer = setTimeout(() => {
               if (isClosed) return;
               const sidLabel = activeRecord?.callSid || 'unknown';
               console.warn(
-                `[Exotel Lifecycle] max_call_duration_reached callSid=${sidLabel} limitSeconds=${MAX_CALL_DURATION_SECONDS}`
+                `[Telephony Lifecycle] max_call_duration_reached callSid=${sidLabel} limitSeconds=${MAX_CALL_DURATION_SECONDS}`
               );
               recordVoicebotEvent(
                 'max_call_duration',
                 `callSid=${sidLabel} limitSeconds=${MAX_CALL_DURATION_SECONDS}`
               );
               logConversationEnd('max_call_duration_exceeded', 'max_duration_timer');
-              closeExotelSocketCleanly('max_call_duration_exceeded');
+              closeStreamSocketCleanly('max_call_duration_exceeded');
             }, MAX_CALL_DURATION_SECONDS * 1000);
           }
 
           const isInboundCall = activeRecord.callDirection === 'inbound';
           recordVoicebotEvent(
             'ws_start',
-            `Mode=${activeRecord.callDirection} CallSid=${activeRecord.callSid} StreamSid=${streamSid || 'none'} Rate=${exotelSampleRate}Hz`
+            `Mode=${activeRecord.callDirection} CallSid=${activeRecord.callSid} StreamId=${streamSid || 'none'} Rate=${streamSampleRate}Hz`
           );
           console.log(
-            `[Exotel Voicebot WS] Stream attached Mode=${activeRecord.callDirection.toUpperCase()} CallSid=${activeRecord.callSid} StreamSid=${streamSid || 'none'} Rate=${exotelSampleRate}Hz InactivityTimeout=${CALL_INACTIVITY_TIMEOUT_MS}ms`
+            `[Plivo Stream WS] Stream attached Mode=${activeRecord.callDirection.toUpperCase()} CallSid=${activeRecord.callSid} StreamId=${streamSid || 'none'} Rate=${streamSampleRate}Hz InactivityTimeout=${CALL_INACTIVITY_TIMEOUT_MS}ms`
           );
 
           const gemmaCfg = getGemmaRuntimeConfig();
@@ -8626,7 +8256,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
             connectingLive = false;
             activeRecord.error = 'Gemma 4 voice engine credentials are missing on the server.';
             recordVoicebotEvent('gemma_missing_key', 'Gemma 4 STT/LLM/TTS config missing');
-            exotelWs.close(1011, 'Voice AI unavailable');
+            streamWs.close(1011, 'Voice AI unavailable');
             return;
           }
 
@@ -8724,7 +8354,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
                     }
                     const sidLabel = activeRecord?.callSid || 'unknown';
                     console.log(
-                      `[Exotel Lifecycle] customer_dnd_requested callSid=${sidLabel} text=${JSON.stringify(currentTurnCustomerText.slice(0, 120))}`
+                      `[Telephony Lifecycle] customer_dnd_requested callSid=${sidLabel} text=${JSON.stringify(currentTurnCustomerText.slice(0, 120))}`
                     );
                     recordVoicebotEvent(
                       'customer_dnd_detected',
@@ -8756,7 +8386,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
                     customerExplicitHangupRequested = true;
                     const sidLabel = activeRecord?.callSid || 'unknown';
                     console.log(
-                      `[Exotel Lifecycle] explicit_hangup_request_detected callSid=${sidLabel} text=${JSON.stringify(currentTurnCustomerText.slice(0, 120))}`
+                      `[Telephony Lifecycle] explicit_hangup_request_detected callSid=${sidLabel} text=${JSON.stringify(currentTurnCustomerText.slice(0, 120))}`
                     );
                     recordVoicebotEvent(
                       'explicit_hangup_detected',
@@ -8796,21 +8426,21 @@ Return JSON: {"subject": "...", "message": "..."}`,
                     pcmChunker.clear();
                     playbackDrainEndMs = Date.now();
                     agentAudioSentInCurrentTurn = false;
-                    if (exotelWs.readyState === WebSocket.OPEN && streamSid) {
-                      exotelWs.send(JSON.stringify({ event: 'clear', stream_sid: streamSid }));
+                    if (streamWs.readyState === WebSocket.OPEN && streamSid) {
+                      streamWs.send(telephonyProvider.encodeClearAudioFrame(streamSid));
                     }
                   }
                 },
                 onAudio24kChunk: (pcm24k) => {
                   if (
-                    exotelWs.readyState === WebSocket.OPEN &&
+                    streamWs.readyState === WebSocket.OPEN &&
                     endCallPhase !== 'waiting_playback_completion' &&
                     endCallPhase !== 'closing'
                   ) {
                     agentAudioSentInCurrentTurn = true;
-                    const pcmExotel = resamplePcm16(pcm24k, 24000, exotelSampleRate);
-                    for (const chunk of pcmChunker.push(pcmExotel)) {
-                      sendExotelAudioChunk(chunk);
+                    const pcmStream = resamplePcm16(pcm24k, 24000, streamSampleRate);
+                    for (const chunk of pcmChunker.push(pcmStream)) {
+                      sendStreamAudioChunk(chunk);
                     }
                   }
                 },
@@ -8854,7 +8484,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
                       };
                     } catch (bookingErr) {
                       console.warn(
-                        `[Exotel Voicebot WS] save_inbound_booking tool error for ${activeRecord.callSid}: ${
+                        `[Plivo Stream WS] save_inbound_booking tool error for ${activeRecord.callSid}: ${
                           bookingErr instanceof Error ? bookingErr.message : String(bookingErr)
                         }`
                       );
@@ -8925,7 +8555,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
                     endCallPhase !== 'waiting_playback_completion' &&
                     endCallPhase !== 'closing'
                   ) {
-                    sendExotelAudioChunk(tail);
+                    sendStreamAudioChunk(tail);
                   }
 
                   if (endCallPhase === 'awaiting_goodbye_turn') {
@@ -8965,11 +8595,11 @@ Return JSON: {"subject": "...", "message": "..."}`,
                 },
                 onWarning: (warnMsg) => {
                   recordVoicebotEvent('gemma_voice_warning', warnMsg);
-                  console.warn('[Exotel Voicebot WS] Audio pipeline degraded:', warnMsg);
+                  console.warn('[Plivo Stream WS] Audio pipeline degraded:', warnMsg);
                 },
                 onError: (errMsg) => {
                   recordVoicebotEvent('gemma_voice_error', errMsg);
-                  console.error('[Exotel Voicebot WS] Gemma Voice error:', errMsg);
+                  console.error('[Plivo Stream WS] Gemma Voice error:', errMsg);
                   if (activeRecord) activeRecord.error = errMsg;
                 },
               },
@@ -8987,16 +8617,16 @@ Return JSON: {"subject": "...", "message": "..."}`,
               `Gemma 4 (${gemmaCfg.voiceModel}) + STT (${gemmaCfg.sttModel}) + TTS (${gemmaCfg.ttsModel}) ready (${language}, ${voiceName})`
             );
             console.log(
-              `[Exotel Voicebot WS] Gemma 4 Voice pipeline connected (${gemmaCfg.voiceModel} / ${language} / ${voiceName})`
+              `[Plivo Stream WS] Gemma 4 Voice pipeline connected (${gemmaCfg.voiceModel} / ${language} / ${voiceName})`
             );
 
             // Flush any caller audio frames buffered while pipeline initialized
             while (pendingInboundAudio.length > 0) {
               const queued = pendingInboundAudio.shift();
-              if (queued) forwardExotelMediaToGemma(queued);
+              if (queued) forwardStreamMediaToGemma(queued);
             }
 
-            const exotelFallbackGreeting = isInboundCall
+            const fallbackGreeting = isInboundCall
               ? inboundAgentConfig.inboundEnabled
                 ? activeRecord.inboundGreeting?.trim() ||
                   getDefaultInboundGreetingForLanguage(language, {
@@ -9024,44 +8654,43 @@ Return JSON: {"subject": "...", "message": "..."}`,
                     studentName: customerName,
                     basePrompt,
                   }),
-              exotelFallbackGreeting
+              fallbackGreeting
             );
           } catch (voiceErr) {
             connectingLive = false;
             const errMsg =
               voiceErr instanceof Error ? voiceErr.message : 'Failed to initialize Gemma 4 Voice pipeline';
             recordVoicebotEvent('gemma_connect_failed', errMsg);
-            console.error('[Exotel Voicebot WS] Gemma connect failed:', errMsg);
+            console.error('[Plivo Stream WS] Gemma connect failed:', errMsg);
             if (activeRecord) activeRecord.error = errMsg;
-            if (exotelWs.readyState === WebSocket.OPEN) {
-              exotelWs.close(1011, 'Gemma 4 voice initialization failed');
+            if (streamWs.readyState === WebSocket.OPEN) {
+              streamWs.close(1011, 'Gemma 4 voice initialization failed');
             }
           }
-        } else if (eventType === 'media') {
-          const payloadB64 = msg.media?.payload;
-          if (typeof payloadB64 === 'string' && payloadB64.length > 0) {
+        } else if (frame.type === 'media') {
+          if (frame.payloadB64.length > 0) {
             inboundFrames += 1;
             if (liveSession) {
-              forwardExotelMediaToGemma(payloadB64);
+              forwardStreamMediaToGemma(frame.payloadB64);
             } else if (connectingLive && pendingInboundAudio.length < 40) {
-              pendingInboundAudio.push(payloadB64);
+              pendingInboundAudio.push(frame.payloadB64);
             }
           }
-        } else if (eventType === 'stop') {
-          await cleanup('exotel_stop_event');
+        } else if (frame.type === 'stop') {
+          await cleanup('plivo_stop_event');
         }
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error);
         recordVoicebotEvent('ws_message_error', errMsg);
-        console.error('[Exotel Voicebot WS] Message error:', error);
+        console.error('[Plivo Stream WS] Message error:', error);
       }
     });
 
-    exotelWs.on('close', (code, reasonBuf) => {
+    streamWs.on('close', (code, reasonBuf) => {
       const reasonText = reasonBuf ? reasonBuf.toString('utf8') : '';
       void cleanup(`ws_close_${code}${reasonText ? `_${reasonText}` : ''}`);
     });
-    exotelWs.on('error', (err) => {
+    streamWs.on('error', (err) => {
       void cleanup(`ws_error_${err?.message || 'unknown'}`);
     });
   });
@@ -9077,7 +8706,7 @@ Return JSON: {"subject": "...", "message": "..."}`,
       record.status = 'Calling';
       persistCallRecordToFirestore(record);
 
-      // Automatic call-ending & playback synchronization state (mirrors Exotel lifecycle)
+      // Automatic call-ending & playback synchronization state (mirrors telephony lifecycle)
       type DemoEndPhase = 'active' | 'awaiting_goodbye_turn' | 'waiting_playback_completion' | 'closing';
       let endPhase: DemoEndPhase = 'active';
       let endReason = '';

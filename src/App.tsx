@@ -383,7 +383,7 @@ export default function App() {
               isSyncing={state.isSyncingBookings}
               isGoogleAuthed={isSignedIn}
               geminiConfigured={Boolean(state.capabilities?.geminiConfigured)}
-              exotelCallerId={state.capabilities?.exotel.callerId || ''}
+              telephonyCallerId={state.capabilities?.telephony.callerId || ''}
               capabilities={state.capabilities}
               agentConfig={state.agentConfig}
               error={state.bookingsError}

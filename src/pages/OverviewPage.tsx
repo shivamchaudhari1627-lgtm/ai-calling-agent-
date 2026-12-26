@@ -390,7 +390,7 @@ export const OverviewPage: React.FC<OverviewPageProps> = ({
             {roi.callsMade > 0 ? formatInr(roi.estimatedCostInr) : '₹0'}
           </div>
           <div className="text-[11px] text-[#8A8A8E] tabular-nums">
-            ₹{effectiveSettings.exotelRatePerMinInr}/min Exotel + ₹
+            ₹{effectiveSettings.telephonyRatePerMinInr}/min Plivo + ₹
             {effectiveSettings.geminiCostPerMinInr}/min Gemini
           </div>
         </div>

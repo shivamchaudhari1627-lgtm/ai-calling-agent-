@@ -1,4 +1,5 @@
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { cert, getApp, getApps, initializeApp } from 'firebase-admin/app';
@@ -41,7 +42,7 @@ export interface PersistedCallRecord extends CallHistoryEntry {
   streamConnected: boolean;
   streamActive?: boolean;
   startedAtMs: number;
-  lastPolledExotelAt: number;
+  lastPolledTelephonyAt: number;
   interestedSheetSynced: boolean;
   interestAnalysis: CallInterestAnalysis | null;
   leadScoring?: LeadScoringResult | null;
@@ -138,12 +139,12 @@ function logFirestoreWarningOnce(context: string, err: unknown): void {
 
 function stripSensitiveCallFields(record: PersistedCallRecord & {
   googleAccessToken?: unknown;
-  exotelAuthHeader?: unknown;
+  telephonyAuthHeader?: unknown;
   finalizingPromise?: unknown;
 }): Record<string, unknown> {
   const {
     googleAccessToken: _gat,
-    exotelAuthHeader: _eah,
+    telephonyAuthHeader: _tah,
     finalizingPromise: _fp,
     ...rest
   } = record;
@@ -160,6 +161,41 @@ function ensureWorkspaceRootDoc(db: Firestore, workspaceId: string): void {
     });
 }
 
+/**
+ * Checks synchronously whether Firebase Admin / Google Cloud credentials are available
+ * so local development without ADC never triggers an unhandled gRPC auth rejection.
+ */
+function hasLikelyGoogleCredentials(): boolean {
+  if ((process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim()) return true;
+  const gac = (process.env.GOOGLE_APPLICATION_CREDENTIALS || '').trim();
+  if (gac && fs.existsSync(gac)) return true;
+
+  // Running on Google Cloud (Cloud Run, App Engine, Cloud Functions, GKE) provides metadata ADC
+  if (
+    process.env.K_SERVICE ||
+    process.env.GAE_ENV ||
+    process.env.FUNCTION_TARGET ||
+    process.env.GOOGLE_CLOUD_WORKSTATIONS
+  ) {
+    return true;
+  }
+
+  // Standard gcloud ADC file locations
+  const candidates = [
+    path.join(os.homedir(), '.config', 'gcloud', 'application_default_credentials.json'),
+  ];
+  if (process.env.APPDATA) {
+    candidates.push(path.join(process.env.APPDATA, 'gcloud', 'application_default_credentials.json'));
+  }
+  return candidates.some((p) => {
+    try {
+      return fs.existsSync(p);
+    } catch {
+      return false;
+    }
+  });
+}
+
 export async function initFirestoreStore(): Promise<boolean> {
   const cfg = readFirebaseConfig();
   const projectId = (process.env.FIREBASE_PROJECT_ID || cfg.projectId || '').trim();
@@ -167,6 +203,15 @@ export async function initFirestoreStore(): Promise<boolean> {
 
   if (!projectId) {
     console.warn('[Firestore Store] No projectId found in firebase-applet-config.json; using memory cache only.');
+    return false;
+  }
+
+  if (!hasLikelyGoogleCredentials()) {
+    console.warn(
+      '[Firestore Store] No GCP/Firebase credentials detected (FIREBASE_SERVICE_ACCOUNT_JSON or ADC missing). Running with in-memory cache.'
+    );
+    firestoreDb = null;
+    firestoreEnabled = false;
     return false;
   }
 
@@ -238,7 +283,7 @@ export async function loadStartupStateFromFirestore(maxCalls: number = 500): Pro
   const callsBySid = new Map<string, PersistedCallRecord>();
 
   try {
-    // 1. Always reload non-terminal calls first so late Exotel webhooks after restart never return 401
+    // 1. Always reload non-terminal calls first so late telephony webhooks after restart never return 401
     const [activeSnap, recentSnap] = await Promise.all([
       db.collection(CALLS_COLLECTION).where('terminal', '==', false).get(),
       db
@@ -393,7 +438,7 @@ export async function loadStartupStateFromFirestore(maxCalls: number = 500): Pro
 export function persistCallRecordToFirestore(
   record: PersistedCallRecord & {
     googleAccessToken?: unknown;
-    exotelAuthHeader?: unknown;
+    telephonyAuthHeader?: unknown;
     finalizingPromise?: unknown;
   }
 ): void {

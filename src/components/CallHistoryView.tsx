@@ -290,7 +290,7 @@ export const CallHistoryView: React.FC<CallHistoryViewProps> = ({
                                 Inbound
                                 {item.bookingDetails
                                   ? ` · ${item.bookingDetails.equipmentItem}`
-                                  : ' · Direct ExoPhone'}
+                                  : ' · Direct Plivo Call'}
                               </span>
                             ) : (
                               <>

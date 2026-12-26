@@ -148,7 +148,7 @@ export const ChannelMatrix: React.FC = () => {
               <PhoneIncoming className="mt-0.5 h-4 w-4 shrink-0 text-[#A24CF5]" aria-hidden="true" />
               <div>
                 <div className="font-medium text-[#0B0B0C]">Inbound &amp; Outbound</div>
-                <div className="text-[#66666B]">One Exotel line, dual modes</div>
+                <div className="text-[#66666B]">One Plivo line, dual modes</div>
               </div>
             </div>
             <div className="flex items-start gap-2.5">

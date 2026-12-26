@@ -545,7 +545,7 @@ export function isActiveCallRecordStale(
     if (elapsedMs > 15 * 60_000) return true;
     return false;
   }
-  // Exotel outbound calls have TimeLimit=180s + TimeOut=30s; anything past 6m is stale
+  // Telephony outbound calls have TimeLimit=180s + TimeOut=30s; anything past 6m is stale
   return elapsedMs > 6 * 60_000;
 }
 

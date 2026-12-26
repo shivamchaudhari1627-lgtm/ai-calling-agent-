@@ -10,7 +10,7 @@
 
 import nodemailer from 'nodemailer';
 import type { Transporter } from 'nodemailer';
-import { cleanEnvValue } from '../utils/exotelAudio.ts';
+import { cleanEnvValue } from '../utils/telephonyAudio.ts';
 import { computeExponentialJitterDelayMs } from '../utils/gemmaVoicePipeline.ts';
 import {
   buildFormattedEmailHtml,

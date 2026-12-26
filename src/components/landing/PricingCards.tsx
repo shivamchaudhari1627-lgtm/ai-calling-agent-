@@ -30,7 +30,7 @@ const PRICING_PLANS = [
     highlighted: true,
     items: [
       '4,500 AI voice minutes included',
-      'Outbound queues & inbound ExoPhone',
+      'Outbound queues & inbound Plivo line',
       'Interested-lead capture & analytics',
       'Background WhatsApp broadcast logs',
     ],
@@ -44,7 +44,7 @@ const PRICING_PLANS = [
     cadence: 'annual SLA',
     highlighted: false,
     items: [
-      'Dedicated Exotel concurrency channels',
+      'Dedicated Plivo concurrency channels',
       'Custom voice & script engineering',
       'Firestore audit logs & priority routing',
       'Onboarding & dedicated support',
@@ -122,7 +122,7 @@ export const PricingCards: React.FC<PricingCardsProps> = ({
             </button>
           </div>
           <p className="text-[12px] text-[#66666B]">
-            Indicative plans — request a demo for exact Exotel minute rates.
+            Indicative plans — request a demo for exact Plivo minute rates.
           </p>
         </div>
       </ScrollReveal>

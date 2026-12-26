@@ -288,7 +288,7 @@ export interface UtteranceFeedResult {
 
 /**
  * Energy + adaptive noise floor Voice Activity Detector & endpointing state machine
- * for 16 kHz mono Int16 PCM streams (works identically for Exotel PSTN and Browser Mic).
+ * for 16 kHz mono Int16 PCM streams (works identically for Plivo PSTN and Browser Mic).
  */
 export class UtteranceEndpointDetector {
   private readonly sampleRate: number;
