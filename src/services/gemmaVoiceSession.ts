@@ -4,7 +4,7 @@
  *   -> Gemma 4 Multi-Turn LLM + Tool Calling (`gemma-4-26b-a4b-it` / Ollama / vLLM)
  *   -> Sentence-Streamed TTS (`gemini-3.8-flash-lite-tts` / custom, 24 kHz PCM16)
  *
- * Powers both Exotel Voicebot (`/exotel/media-stream`) and Browser Voice Demo (`/ws/voice-demo`)
+ * Powers both Plivo Audio Streaming (`/ws/telephony-stream`) and Browser Voice Demo (`/ws/voice-demo`)
  * with barge-in interruption, tool execution (`save_inbound_booking`, `end_call`),
  * graceful degradation on capacity spikes, and playback-synchronized call termination.
  */

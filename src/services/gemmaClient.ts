@@ -14,7 +14,7 @@
 
 import { GoogleGenAI } from '@google/genai';
 import type { Content, FunctionDeclaration, Part } from '@google/genai';
-import { cleanEnvValue, resamplePcm16 } from '../utils/exotelAudio.ts';
+import { cleanEnvValue, resamplePcm16 } from '../utils/telephonyAudio.ts';
 import {
   computeExponentialJitterDelayMs,
   extractJsonObjectFromText,

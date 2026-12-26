@@ -10,7 +10,7 @@ const FAQ_ITEMS = [
   },
   {
     q: 'How do outbound and inbound phone calls work in India?',
-    a: 'VaaniDial connects directly to Exotel over authenticated WebSockets. Outbound batches dial verified +91 numbers from your sheet, while inbound callers dialing your ExoPhone can book reservations or place product orders around the clock.',
+    a: 'VaaniDial connects directly to Plivo over authenticated bidirectional audio WebSockets. Outbound batches dial verified +91 numbers from your sheet, while inbound callers dialing your Plivo number can book reservations or place product orders around the clock.',
   },
   {
     q: 'Can the AI switch between Hindi, Hinglish, and English?',
@@ -45,7 +45,7 @@ export const FaqAccordion: React.FC = () => {
             Common questions from teams.
           </h2>
           <p className="max-w-sm text-[15px] leading-relaxed text-[#66666B]">
-            Everything you need to know about Google Sheets sync, Exotel numbers, and WhatsApp automation.
+            Everything you need to know about Google Sheets sync, Plivo numbers, and WhatsApp automation.
           </p>
         </ScrollReveal>
 

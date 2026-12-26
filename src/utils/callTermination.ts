@@ -1,6 +1,6 @@
 /**
  * Pure conversation-completion detection, PCM playback timing, voice-activity RMS,
- * and configurable inactivity timeout helpers for Exotel AgentStream + Gemini Live calls
+ * and configurable inactivity timeout helpers for Telephony Media Stream + Voice AI calls
  * and Browser Live Voice Demo sessions.
  * Supports Hindi (Devanagari), English, and Hinglish without external dependencies.
  */
@@ -52,8 +52,8 @@ export function computePcm16Rms(pcmBytes: Uint8Array): number {
 }
 
 /**
- * Computes how long (ms) to wait for Exotel AgentStream to finish playing all buffered
- * closing audio chunks before closing the WebSocket as a fallback if Exotel does not echo `mark`.
+ * Computes how long (ms) to wait for the telephony stream to finish playing all buffered
+ * closing audio chunks before closing the WebSocket as a fallback if no checkpoint ack arrives.
  */
 export function computeGoodbyePlaybackWaitMs(params: {
   playbackDrainEndMs: number;

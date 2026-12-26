@@ -305,10 +305,10 @@ export function useVaaniDialState(
   const refreshCapabilities = useCallback(async () => {
     try {
       const data = await fetchServerCapabilities();
-      if (data && data.exotel) {
+      if (data && data.telephony) {
         setCapabilities({
           geminiConfigured: Boolean(data.geminiConfigured),
-          exotel: data.exotel,
+          telephony: data.telephony,
           whatsapp: data.whatsapp,
           email: data.email,
         });
@@ -1034,7 +1034,7 @@ export function useVaaniDialState(
         ]);
         if (!suppressBanner) {
           setActiveCallBanner(
-            `Calling ${customer.name || customer.normalizedPhone} via Exotel (${agentConfig.language})...`
+            `Calling ${customer.name || customer.normalizedPhone} via Plivo (${agentConfig.language})...`
           );
         }
 
@@ -1563,7 +1563,7 @@ export function useVaaniDialState(
       setPendingAuthRequest({
         mode: isRetry ? 'retry' : 'single',
         defaultChannel,
-        exotelConfigured: Boolean(capabilities?.exotel.configured),
+        telephonyConfigured: Boolean(capabilities?.telephony.configured),
         geminiConfigured: Boolean(capabilities?.geminiConfigured),
         customers: [customer],
         sheetTitle: connectedSheetTitle,
@@ -1601,7 +1601,7 @@ export function useVaaniDialState(
         defaultQueueOrder: 'smart',
         groupLabel: options.groupLabel,
         includePreviouslyCalled: options.includePreviouslyCalled,
-        exotelConfigured: Boolean(capabilities?.exotel.configured),
+        telephonyConfigured: Boolean(capabilities?.telephony.configured),
         geminiConfigured: Boolean(capabilities?.geminiConfigured),
         customers: eligibleCustomers,
         callHistory,

@@ -46,7 +46,7 @@ interface BookingsViewProps {
   isSyncing: boolean;
   isGoogleAuthed: boolean;
   geminiConfigured: boolean;
-  exotelCallerId: string;
+  telephonyCallerId: string;
   capabilities: ServerCapabilities | null;
   agentConfig: AgentConfig;
   error: string | null;
@@ -101,7 +101,7 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
   isSyncing,
   isGoogleAuthed,
   geminiConfigured,
-  exotelCallerId,
+  telephonyCallerId,
   capabilities,
   agentConfig,
   error,
@@ -116,12 +116,12 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
   const [page, setPage] = useState(1);
   const [copiedPhone, setCopiedPhone] = useState(false);
   const [copiedUrlKey, setCopiedUrlKey] = useState<'dynamic' | 'wss' | null>(null);
-  const [showExotelGuide, setShowExotelGuide] = useState(false);
+  const [showTelephonyGuide, setShowTelephonyGuide] = useState(false);
   const pageSize = 15;
 
   const formattedNumber = useMemo(
-    () => formatCallableIndianNumber(exotelCallerId),
-    [exotelCallerId]
+    () => formatCallableIndianNumber(telephonyCallerId),
+    [telephonyCallerId]
   );
 
   const sheetExternalUrl = useMemo(() => {
@@ -154,9 +154,9 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
   const pagedBookings = filteredBookings.slice((safePage - 1) * pageSize, safePage * pageSize);
 
   const isSheetConnected = Boolean(connectedSpreadsheetId && connectedSheetTitle);
-  const exotelReady = Boolean(capabilities?.exotel.configured);
-  const wsSecretReady = capabilities?.exotel.wsSecretConfigured !== false;
-  const inboundActive = agentConfig.inboundEnabled && exotelReady && geminiConfigured;
+  const telephonyReady = Boolean(capabilities?.telephony.configured);
+  const wsSecretReady = capabilities?.telephony.wsSecretConfigured !== false;
+  const inboundActive = agentConfig.inboundEnabled && telephonyReady && geminiConfigured;
 
   const handleCopy = async (text: string, kind: 'phone' | 'dynamic' | 'wss') => {
     if (!text) return;
@@ -221,8 +221,8 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
           </h2>
           <p className="mt-1 text-sm text-[#3A3A3C] dark:text-[#C7C7CC]">
             {isSheetConnected
-              ? `Callers dialing your ExoPhone can book reservations or place product orders, synced to "${connectedSheetTitle}" · ${bookingsSheetTab || BOOKINGS_SHEET_TAB_NAME}.`
-              : 'Callers dialing your ExoPhone can book reservations or place orders automatically, saved on server and synced to your Bookings tab once a sheet is connected.'}
+              ? `Callers dialing your Plivo number can book reservations or place product orders, synced to "${connectedSheetTitle}" · ${bookingsSheetTab || BOOKINGS_SHEET_TAB_NAME}.`
+              : 'Callers dialing your Plivo number can book reservations or place orders automatically, saved on server and synced to your Bookings tab once a sheet is connected.'}
           </p>
         </div>
 
@@ -306,10 +306,10 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
                 />
                 {!agentConfig.inboundEnabled
                   ? 'Inbound Line Paused'
-                  : !exotelReady
-                    ? 'Needs Exotel Credentials'
+                  : !telephonyReady
+                    ? 'Needs Plivo Credentials'
                     : !wsSecretReady
-                      ? 'Add EXOTEL_WS_SECRET to Answer Live Calls'
+                      ? 'Add PLIVO_WS_SECRET to Answer Live Calls'
                       : 'Inbound Calling Active'}
               </span>
 
@@ -327,7 +327,7 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
                   data-testid="inbound-callable-number"
                   className="mt-0.5 font-display text-2xl sm:text-3xl font-semibold tracking-tight text-[#0B0B0C] dark:text-[#F5F5F7] font-mono tabular-nums"
                 >
-                  {formattedNumber.display || 'Sign in to view ExoPhone'}
+                  {formattedNumber.display || 'Sign in to view Plivo Number'}
                 </div>
               </div>
 
@@ -335,7 +335,7 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
                 <div className="flex items-center gap-2 pt-2 sm:pt-0">
                   <button
                     type="button"
-                    onClick={() => void handleCopy(exotelCallerId, 'phone')}
+                    onClick={() => void handleCopy(telephonyCallerId, 'phone')}
                     className="vd-btn-secondary h-9 px-3.5 text-xs"
                   >
                     {copiedPhone ? (
@@ -415,31 +415,31 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
           </div>
         </div>
 
-        {/* Exotel Inbound Flow Setup Toggle & URLs */}
+        {/* Plivo Inbound Flow Setup Toggle & URLs */}
         <div className="border-t border-black/6 dark:border-white/8 pt-4">
           <button
             type="button"
-            onClick={() => setShowExotelGuide((v) => !v)}
+            onClick={() => setShowTelephonyGuide((v) => !v)}
             className="inline-flex items-center gap-1.5 text-xs font-medium text-[#3A3A3C] dark:text-[#C7C7CC] hover:text-[#F2511F] transition-colors"
           >
             <ChevronDown
-              className={`h-3.5 w-3.5 transition-transform ${showExotelGuide ? 'rotate-180' : ''}`}
+              className={`h-3.5 w-3.5 transition-transform ${showTelephonyGuide ? 'rotate-180' : ''}`}
             />
-            <span>Exotel Inbound Flow Setup (Connect ExoPhone {formattedNumber.display || 'Number'})</span>
+            <span>Plivo Inbound Flow Setup (Connect Plivo Number {formattedNumber.display || telephonyCallerId || ''})</span>
           </button>
 
-          {showExotelGuide && (
+          {showTelephonyGuide && (
             <div className="mt-3 grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
               <div className="rounded-2xl border border-black/6 dark:border-white/8 bg-[#FAF9F7] dark:bg-[#1D1D20] p-4 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-medium text-[#0B0B0C] dark:text-[#F5F5F7]">
-                    Option A — Dynamic Voicebot URL (Recommended)
+                    Answer URL (Plivo Application → Answer URL)
                   </span>
-                  {capabilities?.exotel.dynamicVoicebotUrl && (
+                  {capabilities?.telephony.answerUrl && (
                     <button
                       type="button"
                       onClick={() =>
-                        void handleCopy(capabilities.exotel.dynamicVoicebotUrl || '', 'dynamic')
+                        void handleCopy(capabilities.telephony.answerUrl || '', 'dynamic')
                       }
                       className="inline-flex items-center gap-1 text-xs font-medium text-[#0B0B0C] dark:text-[#F5F5F7] hover:text-[#F2511F]"
                     >
@@ -458,27 +458,27 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
                   )}
                 </div>
                 <div className="rounded-xl border border-black/6 dark:border-white/8 bg-white dark:bg-[#151517] px-3 py-2 font-mono text-[11px] text-[#3A3A3C] dark:text-[#C7C7CC] break-all">
-                  {capabilities?.exotel.dynamicVoicebotUrl || 'Sign in to load public Dynamic URL'}
+                  {capabilities?.telephony.answerUrl || 'Sign in to load public Answer URL'}
                 </div>
                 <p className="text-[11px] text-[#8A8A8E] leading-relaxed">
-                  In Exotel Dashboard → App Bazaar, attach your ExoPhone to App ID{' '}
+                  In Plivo Console → Voice → Applications, set Answer URL to this endpoint (POST) and Hangup URL to{' '}
                   <span className="font-mono text-[#0B0B0C] dark:text-[#F5F5F7]">
-                    {capabilities?.exotel.appId || '1420128'}
-                  </span>{' '}
-                  with a Voicebot Applet using this Dynamic URL (or Option B WSS URL) followed by a Hangup Applet.
+                    {capabilities?.telephony.webhookUrl || '/api/telephony/webhook'}
+                  </span>
+                  . VaaniDial returns bidirectional PCM16 <span className="font-mono">&lt;Stream&gt;</span> XML automatically.
                 </p>
               </div>
 
               <div className="rounded-2xl border border-black/6 dark:border-white/8 bg-[#FAF9F7] dark:bg-[#1D1D20] p-4 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-medium text-[#0B0B0C] dark:text-[#F5F5F7]">
-                    Option B — Static Voicebot WebSocket URL
+                    Audio Stream WebSocket URL
                   </span>
-                  {capabilities?.exotel.voicebotWsUrl && (
+                  {capabilities?.telephony.streamWsUrl && (
                     <button
                       type="button"
                       onClick={() =>
-                        void handleCopy(capabilities.exotel.voicebotWsUrl || '', 'wss')
+                        void handleCopy(capabilities.telephony.streamWsUrl || '', 'wss')
                       }
                       className="inline-flex items-center gap-1 text-xs font-medium text-[#0B0B0C] dark:text-[#F5F5F7] hover:text-[#F2511F]"
                     >
@@ -497,12 +497,12 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
                   )}
                 </div>
                 <div className="rounded-xl border border-black/6 dark:border-white/8 bg-white dark:bg-[#151517] px-3 py-2 font-mono text-[11px] text-[#3A3A3C] dark:text-[#C7C7CC] break-all">
-                  {capabilities?.exotel.voicebotWsUrl || 'Sign in to load WebSocket URL'}
+                  {capabilities?.telephony.streamWsUrl || 'Sign in to load WebSocket URL'}
                 </div>
                 <p className="text-[11px] text-[#8A8A8E] leading-relaxed">
                   {wsSecretReady
-                    ? 'WebSocket secret (?secret=) is active and automatically appended to both Dynamic and Static URLs.'
-                    : 'Set EXOTEL_WS_SECRET in server environment variables so Exotel WebSocket connections authenticate cleanly.'}
+                    ? 'WebSocket secret (?secret=) is active and automatically appended inside the Answer XML.'
+                    : 'Set PLIVO_WS_SECRET in server environment variables so Plivo WebSocket connections authenticate cleanly.'}
                 </p>
               </div>
             </div>
@@ -660,7 +660,7 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
                         <div className="font-mono text-[11px] text-[#8A8A8E] truncate max-w-[140px]">
                           {item.callSid.startsWith('inbound_demo_')
                             ? 'Inbound Demo'
-                            : 'ExoPhone Call'}
+                            : 'Plivo Call'}
                         </div>
                       )}
                     </td>
@@ -726,8 +726,8 @@ export const BookingsView: React.FC<BookingsViewProps> = ({
               </div>
               <p className="text-xs text-[#8A8A8E] leading-relaxed">
                 {bookings.length === 0
-                  ? `When a customer dials your ExoPhone${
-                      exotelCallerId ? ` (${exotelCallerId})` : ''
+                  ? `When a customer dials your Plivo number${
+                      telephonyCallerId ? ` (${telephonyCallerId})` : ''
                     } or you run an Inbound Booking Demo, VaaniDial captures their booking and syncs it to "${BOOKINGS_SHEET_TAB_NAME}".`
                   : 'No bookings match your current status filter or search query.'}
               </p>

@@ -101,7 +101,7 @@ export const Topbar: React.FC<TopbarProps> = ({
     return () => document.removeEventListener('mousedown', onPointerDown);
   }, [menuOpen]);
 
-  const exotelTone: StatusTone = capabilities?.exotel.configured ? 'green' : 'amber';
+  const telephonyTone: StatusTone = capabilities?.telephony.configured ? 'green' : 'amber';
   const geminiTone: StatusTone = capabilities?.geminiConfigured ? 'green' : 'red';
   const sheetTone: StatusTone = connectedSheetTitle ? 'green' : 'amber';
   const whatsappTone: StatusTone = whatsappStatus?.configured
@@ -135,9 +135,9 @@ export const Topbar: React.FC<TopbarProps> = ({
       {/* Center/Right Telemetry Status Chips (desktop) */}
       <div className="hidden xl:flex items-center gap-2">
         <StatusChip
-          label="Exotel"
-          tone={exotelTone}
-          title={capabilities?.exotel.configured ? 'Exotel ready' : 'Exotel not configured'}
+          label="Plivo"
+          tone={telephonyTone}
+          title={capabilities?.telephony.configured ? 'Plivo ready' : 'Plivo not configured'}
         />
         <StatusChip
           label="Gemini"
@@ -220,7 +220,7 @@ export const Topbar: React.FC<TopbarProps> = ({
               </div>
 
               <div className="xl:hidden px-3 py-2.5 border-b border-black/6 dark:border-white/8 flex flex-wrap gap-1.5">
-                <StatusChip label="Exotel" tone={exotelTone} />
+                <StatusChip label="Plivo" tone={telephonyTone} />
                 <StatusChip label="Gemini" tone={geminiTone} />
                 <StatusChip label="Sheet" tone={sheetTone} />
                 <StatusChip label="WhatsApp" tone={whatsappTone} />

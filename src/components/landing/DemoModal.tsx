@@ -3,6 +3,7 @@ import { Loader2, X } from 'lucide-react';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { validateDemoRequestPayload } from '../../utils/demoRequest';
 import { EDITORIAL_EASE } from './MotionPrimitives';
+import { CornerBrackets } from './IsometricCubes';
 
 interface DemoModalProps {
   open: boolean;
@@ -99,7 +100,7 @@ export const DemoModal: React.FC<DemoModalProps> = ({ open, onClose, onSuccess }
           animate={{ opacity: 1 }}
           exit={prefersReduced ? undefined : { opacity: 0 }}
           transition={{ duration: 0.2, ease: EDITORIAL_EASE }}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-xs p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-md p-4"
           onClick={(e) => {
             if (e.target === e.currentTarget && !submitting) {
               onClose();
@@ -111,128 +112,143 @@ export const DemoModal: React.FC<DemoModalProps> = ({ open, onClose, onSuccess }
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={prefersReduced ? undefined : { opacity: 0, y: 12, scale: 0.98 }}
             transition={{ duration: 0.24, ease: EDITORIAL_EASE }}
-            className="w-full max-w-md rounded-[24px] border border-black/[0.08] bg-white p-7 shadow-[0_28px_70px_rgba(0,0,0,0.16)] space-y-5"
+            className="relative w-full max-w-md border border-white/15 bg-[#120604]/95 p-7 text-[#F7F3EF] shadow-[0_32px_90px_rgba(0,0,0,0.65)] backdrop-blur-2xl space-y-5"
           >
+            <CornerBrackets size={10} colorClass="border-white/55" />
+
             <div className="flex items-start justify-between gap-4">
-              <div className="space-y-1">
+              <div className="space-y-1.5">
+                <span className="bb-pill-tag">Book a demo</span>
                 <h2
                   id="landing-demo-modal-title"
-                  className="font-display text-[24px] font-medium tracking-[-0.03em] text-[#0B0B0C]"
+                  className="font-display text-[26px] font-normal tracking-[-0.03em] text-[#F7F3EF]"
                 >
-                  Request a demo
+                  Request a live call
                 </h2>
-                <p className="text-[13px] leading-relaxed text-[#66666B]">
+                <p className="text-[13px] leading-relaxed text-[#F7F3EF]/62">
                   Share your details and our team will call you with a live Hindi &amp; Hinglish VaaniDial sample.
                 </p>
               </div>
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={submitting}
-            aria-label="Close demo request modal"
-            className="inline-flex h-10 w-10 items-center justify-center rounded-[12px] border border-black/[0.08] text-[#66666B] hover:text-[#0B0B0C] transition-colors shrink-0"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-
-        <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4" noValidate>
-          {/* Honeypot anti-bot field (invisible to humans) */}
-          <div className="sr-only" aria-hidden="true">
-            <label htmlFor="demo-website-field">Company website</label>
-            <input
-              id="demo-website-field"
-              name="website"
-              type="text"
-              tabIndex={-1}
-              autoComplete="off"
-              value={honeypot}
-              onChange={(e) => setHoneypot(e.target.value)}
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="demo-name" className="block text-[13px] font-medium text-[#0B0B0C]">
-              Full name
-            </label>
-            <input
-              id="demo-name"
-              name="name"
-              type="text"
-              required
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="Aarav Sharma"
-              className="h-12 w-full rounded-[12px] border border-black/[0.12] bg-[#F2F2F2]/60 px-3.5 text-[14px] text-[#0B0B0C] placeholder:text-[#66666B] focus:border-[#A24CF5] focus:bg-white focus:outline-none"
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="demo-business" className="block text-[13px] font-medium text-[#0B0B0C]">
-              Business name
-            </label>
-            <input
-              id="demo-business"
-              name="business"
-              type="text"
-              required
-              value={business}
-              onChange={(e) => setBusiness(e.target.value)}
-              placeholder="Apex Dental Clinic"
-              className="h-12 w-full rounded-[12px] border border-black/[0.12] bg-[#F2F2F2]/60 px-3.5 text-[14px] text-[#0B0B0C] placeholder:text-[#66666B] focus:border-[#A24CF5] focus:bg-white focus:outline-none"
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="demo-phone" className="block text-[13px] font-medium text-[#0B0B0C]">
-              Phone number
-            </label>
-            <input
-              id="demo-phone"
-              name="phone"
-              type="tel"
-              required
-              value={phone}
-              onChange={(e) => setPhone(e.target.value)}
-              placeholder="+91 98765 43210"
-              className="h-12 w-full rounded-[12px] border border-black/[0.12] bg-[#F2F2F2]/60 px-3.5 text-[14px] text-[#0B0B0C] placeholder:text-[#66666B] focus:border-[#A24CF5] focus:bg-white focus:outline-none"
-            />
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="demo-email" className="block text-[13px] font-medium text-[#0B0B0C]">
-              Work email
-            </label>
-            <input
-              id="demo-email"
-              name="email"
-              type="email"
-              required
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="aarav@company.in"
-              className="h-12 w-full rounded-[12px] border border-black/[0.12] bg-[#F2F2F2]/60 px-3.5 text-[14px] text-[#0B0B0C] placeholder:text-[#66666B] focus:border-[#A24CF5] focus:bg-white focus:outline-none"
-            />
-          </div>
-
-          {error && (
-            <div
-              role="alert"
-              className="rounded-[12px] border border-red-500/20 bg-red-50 px-3.5 py-2.5 text-[13px] text-red-700"
-            >
-              {error}
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={submitting}
+                aria-label="Close demo request modal"
+                className="inline-flex h-9 w-9 items-center justify-center border border-white/15 text-[#F7F3EF]/65 hover:border-white/40 hover:text-white transition-colors shrink-0"
+              >
+                <X className="h-4 w-4" />
+              </button>
             </div>
-          )}
 
-          <button
-            type="submit"
-            disabled={submitting}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-[14px] bg-[#A24CF5] px-[28px] py-[16px] text-[15px] font-medium text-white hover:bg-[#8E37E2] transition-colors disabled:opacity-60"
-          >
-            {submitting && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
-            <span>{submitting ? 'Submitting...' : 'Request a demo'}</span>
-          </button>
-        </form>
+            <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4" noValidate>
+              {/* Honeypot anti-bot field */}
+              <div className="sr-only" aria-hidden="true">
+                <label htmlFor="demo-website-field">Company website</label>
+                <input
+                  id="demo-website-field"
+                  name="website"
+                  type="text"
+                  tabIndex={-1}
+                  autoComplete="off"
+                  value={honeypot}
+                  onChange={(e) => setHoneypot(e.target.value)}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="demo-name"
+                  className="block font-mono text-[11px] uppercase tracking-wider text-[#F7F3EF]/65"
+                >
+                  Full name
+                </label>
+                <input
+                  id="demo-name"
+                  name="name"
+                  type="text"
+                  required
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Aarav Sharma"
+                  className="h-11 w-full border border-white/15 bg-black/40 px-3.5 text-[14px] text-[#F7F3EF] placeholder:text-white/30 focus:border-[#FF6B35] focus:outline-none"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="demo-business"
+                  className="block font-mono text-[11px] uppercase tracking-wider text-[#F7F3EF]/65"
+                >
+                  Business name
+                </label>
+                <input
+                  id="demo-business"
+                  name="business"
+                  type="text"
+                  required
+                  value={business}
+                  onChange={(e) => setBusiness(e.target.value)}
+                  placeholder="Apex Dental Clinic"
+                  className="h-11 w-full border border-white/15 bg-black/40 px-3.5 text-[14px] text-[#F7F3EF] placeholder:text-white/30 focus:border-[#FF6B35] focus:outline-none"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="demo-phone"
+                  className="block font-mono text-[11px] uppercase tracking-wider text-[#F7F3EF]/65"
+                >
+                  Phone number
+                </label>
+                <input
+                  id="demo-phone"
+                  name="phone"
+                  type="tel"
+                  required
+                  value={phone}
+                  onChange={(e) => setPhone(e.target.value)}
+                  placeholder="+91 98765 43210"
+                  className="h-11 w-full border border-white/15 bg-black/40 px-3.5 text-[14px] text-[#F7F3EF] placeholder:text-white/30 focus:border-[#FF6B35] focus:outline-none"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="demo-email"
+                  className="block font-mono text-[11px] uppercase tracking-wider text-[#F7F3EF]/65"
+                >
+                  Work email
+                </label>
+                <input
+                  id="demo-email"
+                  name="email"
+                  type="email"
+                  required
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="aarav@company.in"
+                  className="h-11 w-full border border-white/15 bg-black/40 px-3.5 text-[14px] text-[#F7F3EF] placeholder:text-white/30 focus:border-[#FF6B35] focus:outline-none"
+                />
+              </div>
+
+              {error && (
+                <div
+                  role="alert"
+                  className="border border-red-400/30 bg-red-950/50 px-3.5 py-2.5 text-[13px] text-red-200"
+                >
+                  {error}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={submitting}
+                className="inline-flex w-full items-center justify-center gap-2 bg-[#D94E1F] px-6 py-3.5 text-[14px] font-medium text-white hover:bg-[#FF6B35] transition-colors disabled:opacity-60"
+              >
+                {submitting && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+                <span>{submitting ? 'Submitting...' : 'Request a demo'}</span>
+              </button>
+            </form>
           </motion.div>
         </motion.div>
       )}

@@ -237,7 +237,7 @@ export function computeRoiDashboardData(params: {
   }
 
   const perMinuteTotalCost =
-    Math.max(0, settings.exotelRatePerMinInr) + Math.max(0, settings.geminiCostPerMinInr);
+    Math.max(0, settings.telephonyRatePerMinInr) + Math.max(0, settings.geminiCostPerMinInr);
 
   for (const call of filteredCalls) {
     const answered = isAnsweredCall(call);

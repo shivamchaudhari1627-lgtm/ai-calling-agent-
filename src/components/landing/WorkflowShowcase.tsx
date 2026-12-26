@@ -43,7 +43,7 @@ const SHOWCASE_CONFIGS: ReadonlyArray<ShowcaseConfig> = [
     tabLabel: 'Workflows',
     heading: 'Workflows',
     cardTitle: 'Outbound Sheet Queue',
-    cardSubtitle: 'Auto-synced · Live Exotel batch',
+    cardSubtitle: 'Auto-synced · Live Plivo batch',
     rows: [
       {
         primary: 'Ananya Verma',
@@ -75,7 +75,7 @@ const SHOWCASE_CONFIGS: ReadonlyArray<ShowcaseConfig> = [
       {
         id: 'wf-2',
         label: 'VaaniDial places the call in Hindi or Hinglish',
-        sublabel: 'Natural voice conversation via Exotel Voicebot',
+        sublabel: 'Natural voice conversation via Plivo Audio Stream',
         icon: PhoneCall,
         tone: 'coral',
       },
@@ -93,7 +93,7 @@ const SHOWCASE_CONFIGS: ReadonlyArray<ShowcaseConfig> = [
     tabLabel: 'Voice Desk',
     heading: 'Voice Desk',
     cardTitle: 'Inbound Bookings & Orders',
-    cardSubtitle: 'ExoPhone active · 24/7 pickup',
+    cardSubtitle: 'Plivo number active · 24/7 pickup',
     rows: [
       {
         primary: 'Table for 4 · Window',
@@ -117,7 +117,7 @@ const SHOWCASE_CONFIGS: ReadonlyArray<ShowcaseConfig> = [
     nodes: [
       {
         id: 'vd-1',
-        label: 'Customer dials your dedicated ExoPhone number',
+        label: 'Customer dials your dedicated Plivo number',
         sublabel: 'Answered instantly with your custom brand greeting',
         icon: PhoneIncoming,
         tone: 'purple',
@@ -245,7 +245,7 @@ export const WorkflowShowcase: React.FC = () => {
           </AnimatePresence>
         </div>
         <p className="max-w-xl text-[15px] sm:text-[16px] leading-[1.6] text-[#66666B]">
-          Automate outbound calling queues, inbound ExoPhone bookings, and WhatsApp follow-ups inside one connected flow.
+          Automate outbound calling queues, inbound Plivo bookings, and WhatsApp follow-ups inside one connected flow.
         </p>
       </ScrollReveal>
 

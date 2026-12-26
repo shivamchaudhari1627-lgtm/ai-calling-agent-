@@ -10,7 +10,7 @@ const INDUSTRIES = [
     icon: Stethoscope,
     headline: '24/7 inbound appointment desk and lab test reminders.',
     description:
-      'Patients dialing your ExoPhone book OPD slots or home sample pickups in Hindi or English without waiting on hold, while staff see every booking synced directly in Google Sheets.',
+      'Patients dialing your Plivo number book OPD slots or home sample pickups in Hindi or English without waiting on hold, while staff see every booking synced directly in Google Sheets.',
     samplePrompt:
       'Namaste! Apex Diagnostics par call karne ke liye thank you. Kya aap aaj appointment book karna chahte hain?',
     sheetColumns: ['Patient Name', 'Test / Doctor', 'Preferred Slot', 'Booking Status'],

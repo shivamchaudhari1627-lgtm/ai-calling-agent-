@@ -1,6 +1,6 @@
 {
-  "name": "VaaniDial — Hindi AI Voice Dialer & FastAPI Suite",
-  "description": "Automated outbound Hindi voice calling studio with Google Sheets lead sync, Exotel telephony integration, Gemini Live API audio bridge, 30-second pacing, and downloadable Python FastAPI backend.",
+  "name": "VaaniDial — Hindi AI Voice Dialer & Outreach Suite",
+  "description": "Automated outbound & inbound Hindi/Hinglish/English AI voice calling studio with Google Sheets lead sync, Plivo bidirectional PCM16 telephony, Gemini/Gemma voice pipeline, WhatsApp & SMTP outreach, and ROI analytics.",
   "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -3,7 +3,7 @@ import { Check, Copy, Loader2, Mic, RefreshCw, RotateCcw } from 'lucide-react';
 import type {
   AgentConfig,
   ConversationLanguage,
-  ExotelDiagnosticsResult,
+  TelephonyDiagnosticsResult,
   InboundUseCaseMode,
   ServerCapabilities,
   SheetCustomer,
@@ -17,7 +17,7 @@ import {
   getDefaultInboundGreetingForLanguage,
   getDefaultInboundPromptForLanguage,
 } from '../utils/inboundBookings';
-import { verifyExotelConnection } from '../services/googleSheetsClient';
+import { verifyTelephonyConnection } from '../services/googleSheetsClient';
 
 interface VoiceSettingsViewProps {
   config: AgentConfig;
@@ -56,9 +56,9 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
   const [demoCallerPhone, setDemoCallerPhone] = useState<string>('+919820012345');
 
   const [copiedUrl, setCopiedUrl] = useState<'dynamic' | 'wss' | null>(null);
-  const [isTestingExotel, setIsTestingExotel] = useState(false);
-  const [exotelDiag, setExotelDiag] = useState<ExotelDiagnosticsResult | null>(null);
-  const [exotelDiagError, setExotelDiagError] = useState<string | null>(null);
+  const [isTestingTelephony, setIsTestingTelephony] = useState(false);
+  const [telephonyDiag, setTelephonyDiag] = useState<TelephonyDiagnosticsResult | null>(null);
+  const [telephonyDiagError, setTelephonyDiagError] = useState<string | null>(null);
 
   const eligibleOutboundDemoCustomers = useMemo(
     () =>
@@ -77,19 +77,19 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
     return found || eligibleOutboundDemoCustomers[0];
   }, [eligibleOutboundDemoCustomers, selectedCustomerId]);
 
-  const handleTestExotel = async () => {
-    setIsTestingExotel(true);
-    setExotelDiagError(null);
+  const handleTestTelephony = async () => {
+    setIsTestingTelephony(true);
+    setTelephonyDiagError(null);
     try {
-      const result = await verifyExotelConnection();
-      setExotelDiag(result);
+      const result = await verifyTelephonyConnection();
+      setTelephonyDiag(result);
     } catch (err) {
-      setExotelDiag(null);
-      setExotelDiagError(
-        err instanceof Error ? err.message : 'Unable to verify Exotel connection.'
+      setTelephonyDiag(null);
+      setTelephonyDiagError(
+        err instanceof Error ? err.message : 'Unable to verify Plivo connection.'
       );
     } finally {
-      setIsTestingExotel(false);
+      setIsTestingTelephony(false);
     }
   };
 
@@ -175,7 +175,7 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
     });
   };
 
-  const handleCopyExotelUrl = async (url: string | undefined, kind: 'dynamic' | 'wss') => {
+  const handleCopyTelephonyUrl = async (url: string | undefined, kind: 'dynamic' | 'wss') => {
     if (!url) return;
     try {
       await navigator.clipboard.writeText(url);
@@ -207,7 +207,7 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
               AI Voice Model &amp; Dual-Mode Scripts
             </h3>
             <p className="mt-1 text-xs text-[#8A8A8E]">
-              The same Exotel Voicebot WebSocket automatically switches between Outbound Campaign Mode and Inbound Booking Mode based on call metadata.
+              The same Plivo Audio Stream WebSocket automatically switches between Outbound Campaign Mode and Inbound Booking Mode based on call metadata.
             </p>
           </div>
 
@@ -292,10 +292,10 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
               {scriptTab === 'inbound' && isGoogleAuthed && (
                 <span className="text-[11px] text-[#8A8A8E]">
                   {isSavingInboundConfig
-                    ? 'Syncing to live ExoPhone server...'
+                    ? 'Syncing to live Plivo server...'
                     : inboundConfigSavedAt
-                      ? `Synced for live ExoPhone calls · ${inboundConfigSavedAt}`
-                      : 'Auto-synced to live ExoPhone calls'}
+                      ? `Synced for live Plivo calls · ${inboundConfigSavedAt}`
+                      : 'Auto-synced to live Plivo calls'}
                 </span>
               )}
             </div>
@@ -342,7 +342,7 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                     </div>
                     <p className="mt-0.5 text-[11px] text-[#8A8A8E]">
                       {config.inboundEnabled
-                        ? 'Live callers dialing your ExoPhone can book reservations or buy items.'
+                        ? 'Live callers dialing your Plivo number can book reservations or buy items.'
                         : 'Inbound line is paused. Callers hear a polite callback message.'}
                     </p>
                   </div>
@@ -520,7 +520,7 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
           </div>
         </section>
 
-        {/* Right: Live Voice Demo Mode Toggle, Compliance & Exotel Details */}
+        {/* Right: Live Voice Demo Mode Toggle, Compliance & Plivo Details */}
         <section className="xl:col-span-5 space-y-5">
           {/* Live Voice Demo Card */}
           <div className="vd-card p-6 space-y-4">
@@ -701,29 +701,29 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
             <div className="flex items-start justify-between gap-3">
               <div>
                 <h3 className="font-display text-base font-semibold text-[#0B0B0C] dark:text-[#F5F5F7]">
-                  Indian Telephony Provider (Exotel)
+                  Telephony Provider (Plivo)
                 </h3>
                 <p className="mt-1 text-xs text-[#8A8A8E]">
-                  One endpoint powers both Outbound and direct Inbound ExoPhone calls.
+                  One bidirectional PCM16 stream powers both Outbound and direct Inbound Plivo calls.
                 </p>
               </div>
               <button
                 type="button"
-                onClick={() => void handleTestExotel()}
-                disabled={!isGoogleAuthed || isTestingExotel}
+                onClick={() => void handleTestTelephony()}
+                disabled={!isGoogleAuthed || isTestingTelephony}
                 title={
                   isGoogleAuthed
-                    ? 'Verify live Exotel API credentials and regional cluster without placing a call'
-                    : 'Sign in with Google first to test Exotel connectivity'
+                    ? 'Verify live Plivo API credentials and account balance without placing a call'
+                    : 'Sign in with Google first to test Plivo connectivity'
                 }
                 className="vd-btn-secondary h-9 px-3.5 text-xs shrink-0"
               >
-                {isTestingExotel ? (
+                {isTestingTelephony ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <RefreshCw className="h-3.5 w-3.5" />
                 )}
-                <span>{isTestingExotel ? 'Testing...' : 'Test Exotel'}</span>
+                <span>{isTestingTelephony ? 'Testing...' : 'Test Plivo'}</span>
               </button>
             </div>
 
@@ -732,12 +732,12 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                 <dt className="text-[#8A8A8E]">Server Telephony Status</dt>
                 <dd
                   className={
-                    capabilities?.exotel.configured
+                    capabilities?.telephony.configured
                       ? 'font-medium text-emerald-600 dark:text-emerald-400'
                       : 'font-medium text-red-600 dark:text-red-400'
                   }
                 >
-                  {capabilities?.exotel.configured ? 'Configured' : 'Missing Secrets'}
+                  {capabilities?.telephony.configured ? 'Configured' : 'Missing Credentials'}
                 </dd>
               </div>
               <div className="flex items-center justify-between gap-4">
@@ -753,16 +753,16 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                 </dd>
               </div>
               <div className="flex items-center justify-between gap-4">
-                <dt className="text-[#8A8A8E]">WebSocket Secret (EXOTEL_WS_SECRET)</dt>
+                <dt className="text-[#8A8A8E]">WebSocket Secret (PLIVO_WS_SECRET)</dt>
                 <dd
                   className={
-                    capabilities?.exotel.wsSecretConfigured
+                    capabilities?.telephony.wsSecretConfigured
                       ? 'font-medium text-emerald-600 dark:text-emerald-400'
                       : 'font-medium text-[#F2511F]'
                   }
                 >
                   {capabilities
-                    ? capabilities.exotel.wsSecretConfigured
+                    ? capabilities.telephony.wsSecretConfigured
                       ? 'Configured'
                       : 'Missing Secret'
                     : 'Sign in to check'}
@@ -781,53 +781,56 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                 </dd>
               </div>
               <div className="flex items-center justify-between gap-4">
-                <dt className="text-[#8A8A8E]">ExoPhone (Outbound &amp; Inbound)</dt>
+                <dt className="text-[#8A8A8E]">Plivo Number (Outbound &amp; Inbound)</dt>
                 <dd className="font-mono text-[#0B0B0C] dark:text-[#F5F5F7] tabular-nums">
-                  {formatCallableIndianNumber(capabilities?.exotel.callerId).display ||
+                  {formatCallableIndianNumber(capabilities?.telephony.callerId).display ||
+                    capabilities?.telephony.callerId ||
                     'Sign in to view'}
                 </dd>
               </div>
               <div className="flex items-center justify-between gap-4">
-                <dt className="text-[#8A8A8E]">Exotel Voicebot App ID</dt>
+                <dt className="text-[#8A8A8E]">Audio Stream Sample Rate</dt>
                 <dd className="font-mono text-[#0B0B0C] dark:text-[#F5F5F7] tabular-nums">
-                  {capabilities?.exotel.appId || 'Sign in to view'}
+                  {capabilities?.telephony.sampleRate
+                    ? `${capabilities.telephony.sampleRate} Hz PCM16`
+                    : '16000 Hz PCM16'}
                 </dd>
               </div>
             </dl>
 
-            {exotelDiag && (
+            {telephonyDiag && (
               <div
                 className={`rounded-xl border px-3.5 py-2.5 text-xs leading-relaxed ${
-                  exotelDiag.reachable
+                  telephonyDiag.reachable
                     ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                     : 'border-red-500/20 bg-red-500/8 text-red-700 dark:text-red-300'
                 }`}
               >
                 <p className="font-medium">
-                  {exotelDiag.reachable
-                    ? `Connected (${exotelDiag.workingSubdomain})`
-                    : `Connection issue (HTTP ${exotelDiag.httpStatus})`}
+                  {telephonyDiag.reachable
+                    ? `Connected (${telephonyDiag.apiHost})`
+                    : `Connection issue (HTTP ${telephonyDiag.httpStatus})`}
                 </p>
-                <p className="mt-1">{exotelDiag.message}</p>
+                <p className="mt-1">{telephonyDiag.message}</p>
               </div>
             )}
 
-            {exotelDiagError && (
+            {telephonyDiagError && (
               <div className="rounded-xl border border-red-500/20 bg-red-500/8 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-300">
-                {exotelDiagError}
+                {telephonyDiagError}
               </div>
             )}
 
-            {capabilities?.exotel.dynamicVoicebotUrl && (
+            {capabilities?.telephony.answerUrl && (
               <div className="border-t border-black/6 dark:border-white/8 pt-3 space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-medium text-[#3A3A3C] dark:text-[#C7C7CC]">
-                    Dynamic Voicebot URL (Recommended)
+                    Plivo Answer URL (Returns &lt;Stream&gt; XML)
                   </span>
                   <button
                     type="button"
                     onClick={() =>
-                      void handleCopyExotelUrl(capabilities.exotel.dynamicVoicebotUrl, 'dynamic')
+                      void handleCopyTelephonyUrl(capabilities.telephony.answerUrl, 'dynamic')
                     }
                     className="inline-flex items-center gap-1 text-xs font-medium text-[#0B0B0C] dark:text-[#F5F5F7] hover:text-[#F2511F]"
                   >
@@ -845,21 +848,21 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                   </button>
                 </div>
                 <div className="rounded-xl border border-black/6 dark:border-white/8 bg-[#FAF9F7] dark:bg-[#1D1D20] px-3 py-2 font-mono text-[11px] text-[#3A3A3C] dark:text-[#C7C7CC] break-all">
-                  {capabilities.exotel.dynamicVoicebotUrl}
+                  {capabilities.telephony.answerUrl}
                 </div>
               </div>
             )}
 
-            {capabilities?.exotel.voicebotWsUrl && (
+            {capabilities?.telephony.streamWsUrl && (
               <div className="border-t border-black/6 dark:border-white/8 pt-3 space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-medium text-[#3A3A3C] dark:text-[#C7C7CC]">
-                    Dual-Mode Voicebot WebSocket URL
+                    Dual-Mode Audio Stream WebSocket URL
                   </span>
                   <button
                     type="button"
                     onClick={() =>
-                      void handleCopyExotelUrl(capabilities.exotel.voicebotWsUrl, 'wss')
+                      void handleCopyTelephonyUrl(capabilities.telephony.streamWsUrl, 'wss')
                     }
                     className="inline-flex items-center gap-1 text-xs font-medium text-[#0B0B0C] dark:text-[#F5F5F7] hover:text-[#F2511F]"
                   >
@@ -877,7 +880,7 @@ export const VoiceSettingsView: React.FC<VoiceSettingsViewProps> = ({
                   </button>
                 </div>
                 <div className="rounded-xl border border-black/6 dark:border-white/8 bg-[#FAF9F7] dark:bg-[#1D1D20] px-3 py-2 font-mono text-[11px] text-[#3A3A3C] dark:text-[#C7C7CC] break-all">
-                  {capabilities.exotel.voicebotWsUrl}
+                  {capabilities.telephony.streamWsUrl}
                 </div>
               </div>
             )}
