@@ -118,6 +118,12 @@ export function formatAuthErrorMessage(err: unknown, fallback = 'Google sign-in 
         : 'this domain';
     return `This domain (${host}) is not authorized in Firebase Authentication. Add "${host}" under Firebase Console → Authentication → Settings → Authorized domains.`;
   }
+  if (combined.includes('auth/operation-not-allowed')) {
+    return 'Google Sign-In is not enabled in Firebase Authentication yet. Enable the Google provider under Firebase Console → Authentication → Sign-in method.';
+  }
+  if (combined.includes('auth/invalid-api-key') || combined.includes('auth/configuration-not-found')) {
+    return 'Firebase Authentication configuration is missing or invalid. Check your VITE_FIREBASE_* values in .env or firebase-applet-config.json.';
+  }
   if (combined.includes('auth/network-request-failed')) {
     return 'Network error while contacting Google Sign-In. Check your internet connection and try again.';
   }

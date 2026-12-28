@@ -46,7 +46,23 @@ import {
 
 export const SCOPES = ['https://www.googleapis.com/auth/spreadsheets'];
 
-const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
+const env = import.meta.env;
+const resolvedFirebaseConfig = {
+  apiKey: (env.VITE_FIREBASE_API_KEY || firebaseConfig.apiKey || '').trim(),
+  authDomain: (env.VITE_FIREBASE_AUTH_DOMAIN || firebaseConfig.authDomain || '').trim(),
+  projectId: (env.VITE_FIREBASE_PROJECT_ID || firebaseConfig.projectId || '').trim(),
+  storageBucket: (env.VITE_FIREBASE_STORAGE_BUCKET || firebaseConfig.storageBucket || '').trim(),
+  messagingSenderId: (
+    env.VITE_FIREBASE_MESSAGING_SENDER_ID ||
+    firebaseConfig.messagingSenderId ||
+    ''
+  ).trim(),
+  appId: (env.VITE_FIREBASE_APP_ID || firebaseConfig.appId || '').trim(),
+};
+
+export const ACTIVE_FIREBASE_PROJECT_ID = resolvedFirebaseConfig.projectId;
+
+const app = getApps().length > 0 ? getApps()[0] : initializeApp(resolvedFirebaseConfig);
 const auth = getAuth(app);
 
 // Explicitly persist the signed-in Google account in browser local storage / IndexedDB

@@ -1275,11 +1275,22 @@ const FIREBASE_APPLET_META: {
   }
 })();
 
-const FIREBASE_WEB_API_KEY = FIREBASE_APPLET_META.apiKey;
+const FIREBASE_WEB_API_KEY =
+  cleanEnvValue(process.env.FIREBASE_WEB_API_KEY) ||
+  cleanEnvValue(process.env.VITE_FIREBASE_API_KEY) ||
+  FIREBASE_APPLET_META.apiKey;
+const ACTIVE_FIREBASE_PROJECT_ID =
+  cleanEnvValue(process.env.FIREBASE_PROJECT_ID) ||
+  cleanEnvValue(process.env.VITE_FIREBASE_PROJECT_ID) ||
+  FIREBASE_APPLET_META.projectId;
 const EXPECTED_OAUTH_CLIENT_ID =
-  cleanEnvValue(process.env.GOOGLE_OAUTH_CLIENT_ID) || FIREBASE_APPLET_META.oAuthClientId;
+  cleanEnvValue(process.env.GOOGLE_OAUTH_CLIENT_ID) ||
+  cleanEnvValue(process.env.VITE_FIREBASE_OAUTH_CLIENT_ID) ||
+  FIREBASE_APPLET_META.oAuthClientId;
 const EXPECTED_OAUTH_PROJECT_NUMBER =
-  FIREBASE_APPLET_META.projectNumber || (EXPECTED_OAUTH_CLIENT_ID.match(/^(\d+)-/)?.[1] ?? '');
+  cleanEnvValue(process.env.VITE_FIREBASE_MESSAGING_SENDER_ID) ||
+  FIREBASE_APPLET_META.projectNumber ||
+  (EXPECTED_OAUTH_CLIENT_ID.match(/^(\d+)-/)?.[1] ?? '');
 
 function isAllowedOAuthClientId(clientId: string): boolean {
   if (!clientId) return false;
@@ -1398,7 +1409,7 @@ async function verifyGoogleAccessToken(accessToken: string): Promise<VerifiedGoo
   if (!verifiedSub && FIREBASE_WEB_API_KEY && isJwtFormat) {
     try {
       const jwtPayload = decodeJwtPayload(accessToken);
-      const expectedProject = FIREBASE_APPLET_META.projectId;
+      const expectedProject = ACTIVE_FIREBASE_PROJECT_ID;
       const jwtAud = typeof jwtPayload?.aud === 'string' ? jwtPayload.aud.trim() : '';
       const jwtIss = typeof jwtPayload?.iss === 'string' ? jwtPayload.iss.trim() : '';
       const jwtExp = typeof jwtPayload?.exp === 'number' ? jwtPayload.exp * 1000 : 0;

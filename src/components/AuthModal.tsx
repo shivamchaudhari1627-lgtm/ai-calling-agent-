@@ -1,6 +1,7 @@
 import React from 'react';
-import { Loader2, ShieldCheck, X } from 'lucide-react';
+import { ExternalLink, Loader2, ShieldCheck, X } from 'lucide-react';
 import { BrandLogo } from './ui/BrandLogo';
+import { ACTIVE_FIREBASE_PROJECT_ID } from '../services/googleSheetsClient';
 
 interface AuthModalProps {
   open: boolean;
@@ -19,11 +20,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 }) => {
   if (!open) return null;
 
+  const showFirebaseConsoleLink =
+    Boolean(authError && ACTIVE_FIREBASE_PROJECT_ID) &&
+    /authorized domains|not enabled in firebase authentication/i.test(authError || '');
+  const firebaseConsoleUrl = /not enabled/i.test(authError || '')
+    ? `https://console.firebase.google.com/project/${ACTIVE_FIREBASE_PROJECT_ID}/authentication/providers`
+    : `https://console.firebase.google.com/project/${ACTIVE_FIREBASE_PROJECT_ID}/authentication/settings`;
+
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-labelledby="vd-auth-modal-title"
+      data-lenis-prevent
       className="fixed inset-0 z-50 flex items-center justify-center bg-[#FAF9F7]/85 dark:bg-[#0B0B0C]/85 backdrop-blur-md p-4"
     >
       <div className="relative w-full max-w-md rounded-[20px] border border-black/8 dark:border-white/10 bg-white dark:bg-[#151517] p-8 shadow-[0_20px_60px_rgba(0,0,0,0.08)]">
@@ -55,9 +64,20 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           {authError && (
             <div
               role="alert"
-              className="w-full rounded-[12px] border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-4 py-3 text-left text-xs text-red-700 dark:text-red-300 leading-relaxed"
+              className="w-full rounded-[12px] border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 px-4 py-3 text-left text-xs text-red-700 dark:text-red-300 leading-relaxed space-y-2"
             >
-              {authError}
+              <p>{authError}</p>
+              {showFirebaseConsoleLink && (
+                <a
+                  href={firebaseConsoleUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 font-semibold underline underline-offset-2 hover:opacity-80"
+                >
+                  <span>Open Firebase Auth Console ({ACTIVE_FIREBASE_PROJECT_ID})</span>
+                  <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                </a>
+              )}
             </div>
           )}
 

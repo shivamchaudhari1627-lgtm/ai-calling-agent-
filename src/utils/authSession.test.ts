@@ -82,6 +82,14 @@ test('formatAuthErrorMessage translates Firebase Auth error codes cleanly', () =
     formatAuthErrorMessage(new Error('Firebase: Error (auth/unauthorized-domain).')),
     /Authorized domains/i
   );
+  assert.match(
+    formatAuthErrorMessage(new Error('Firebase: Error (auth/operation-not-allowed).')),
+    /not enabled in Firebase Authentication/i
+  );
+  assert.match(
+    formatAuthErrorMessage(new Error('Firebase: Error (auth/invalid-api-key).')),
+    /configuration is missing or invalid/i
+  );
   assert.equal(
     formatAuthErrorMessage(new Error('Enter a valid Google Sheets URL.')),
     'Enter a valid Google Sheets URL.'
